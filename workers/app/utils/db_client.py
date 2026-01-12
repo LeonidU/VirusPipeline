@@ -3,15 +3,20 @@
 
 import os
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, Generator, Optional
 
-from sqlalchemy import create_engine, Column, String, Integer, DateTime, Text, JSON
+from sqlalchemy import create_engine, Column, String, Integer, DateTime, Text, JSON, Boolean
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker, Session
 
 from app.utils.logger import get_logger
+
+
+def utc_now() -> datetime:
+    """Return current UTC time as timezone-aware datetime."""
+    return datetime.now(timezone.utc)
 
 logger = get_logger(__name__)
 
@@ -26,41 +31,72 @@ Base = declarative_base()
 
 
 class JobStatus(str, Enum):
-    """Job status enumeration."""
-    PENDING = "pending"
-    QUEUED = "queued"
-    RUNNING = "running"
-    COMPLETED = "completed"
-    FAILED = "failed"
-    CANCELLED = "cancelled"
+    """Job status enumeration - must match backend enum values (UPPERCASE)."""
+    PENDING = "PENDING"
+    QUEUED = "QUEUED"
+    RUNNING = "RUNNING"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
 
 
 class Job(Base):
-    """Job database model."""
+    """Job database model - matches backend schema."""
     
     __tablename__ = "jobs"
     
-    id = Column(String, primary_key=True)
-    pipeline_type = Column(String, nullable=False)
-    status = Column(String, default=JobStatus.PENDING.value)
-    priority = Column(Integer, default=2)  # 0=critical, 1=high, 2=normal, 3=low
+    # Primary key (internal auto-increment)
+    id = Column(Integer, primary_key=True, autoincrement=True)
     
-    input_data = Column(JSON, nullable=False)
-    output_data = Column(JSON, nullable=True)
+    # Public job identifier (JOB-XXXXXXXXXXXX)
+    job_id = Column(String(255), unique=True, nullable=False, index=True)
     
-    progress = Column(Integer, default=0)
-    message = Column(Text, nullable=True)
-    error = Column(Text, nullable=True)
+    # Pipeline info
+    pipeline_type = Column(String(100), nullable=False)
+    pipeline_name = Column(String(255), nullable=True)
+    pipeline_version = Column(String(50), nullable=True)
     
-    celery_task_id = Column(String, nullable=True)
+    # Status and priority
+    status = Column(String(50), default=JobStatus.PENDING.value)
+    priority = Column(String(50), default='NORMAL')  # CRITICAL, HIGH, NORMAL, LOW
     
-    created_at = Column(DateTime, default=datetime.utcnow)
+    # Celery/Worker info
+    celery_task_id = Column(String(255), nullable=True)
+    worker_name = Column(String(255), nullable=True)
+    queue_name = Column(String(100), nullable=True)
+    
+    # Timestamps
+    created_at = Column(DateTime(timezone=True), default=utc_now)
+    queued_at = Column(DateTime, nullable=True)
     started_at = Column(DateTime, nullable=True)
     completed_at = Column(DateTime, nullable=True)
     
+    # Data (JSON)
+    input_data = Column(JSON, nullable=True)
+    parameters = Column(JSON, nullable=True)
+    output_data = Column(JSON, nullable=True)
+    
+    # Error handling
+    error_message = Column(Text, nullable=True)
+    execution_time_seconds = Column(Integer, nullable=True)
+    retry_count = Column(Integer, default=0)
+    max_retries = Column(Integer, default=3)
+    
+    # Tracking/audit
+    submitted_by = Column(String(255), nullable=True)
+    source_ip = Column(String(45), nullable=True)
+    
     # File references
-    input_file = Column(String, nullable=True)
-    output_file = Column(String, nullable=True)
+    input_file_path = Column(String(500), nullable=True)
+    output_file_path = Column(String(500), nullable=True)
+    log_file_path = Column(String(500), nullable=True)
+    
+    # Job hierarchy
+    parent_job_id = Column(String(255), nullable=True)
+    
+    # Flags
+    is_test = Column(Boolean, default=False)
+    is_scheduled = Column(Boolean, default=False)
 
 
 @contextmanager
@@ -78,24 +114,28 @@ class DBClient:
     
     @staticmethod
     def get_job(job_id: str) -> Optional[Dict[str, Any]]:
-        """Get job by ID."""
+        """Get job by job_id (public identifier)."""
         with get_db() as db:
-            job = db.query(Job).filter(Job.id == job_id).first()
+            job = db.query(Job).filter(Job.job_id == job_id).first()
             if job:
                 return {
                     "id": job.id,
+                    "job_id": job.job_id,
                     "pipeline_type": job.pipeline_type,
+                    "pipeline_name": job.pipeline_name,
                     "status": job.status,
                     "priority": job.priority,
-                    "input_data": job.input_data,
-                    "output_data": job.output_data,
-                    "progress": job.progress,
-                    "message": job.message,
-                    "error": job.error,
                     "celery_task_id": job.celery_task_id,
+                    "input_data": job.input_data,
+                    "parameters": job.parameters,
+                    "output_data": job.output_data,
+                    "error_message": job.error_message,
+                    "execution_time_seconds": job.execution_time_seconds,
                     "created_at": job.created_at.isoformat() if job.created_at else None,
                     "started_at": job.started_at.isoformat() if job.started_at else None,
                     "completed_at": job.completed_at.isoformat() if job.completed_at else None,
+                    "input_file_path": job.input_file_path,
+                    "output_file_path": job.output_file_path,
                 }
             return None
     
@@ -104,7 +144,7 @@ class DBClient:
         job_id: str,
         status: JobStatus,
         message: Optional[str] = None,
-        progress: Optional[int] = None,
+        progress: Optional[int] = None,  # Note: progress not in schema, will be ignored
         error: Optional[str] = None,
         output_data: Optional[Dict] = None,
         output_file: Optional[str] = None,
@@ -112,31 +152,34 @@ class DBClient:
     ) -> bool:
         """Update job status and metadata."""
         with get_db() as db:
-            job = db.query(Job).filter(Job.id == job_id).first()
+            job = db.query(Job).filter(Job.job_id == job_id).first()
             if not job:
                 logger.error(f"Job {job_id} not found")
                 return False
             
             job.status = status.value
             
-            if message is not None:
-                job.message = message
-            if progress is not None:
-                job.progress = progress
             if error is not None:
-                job.error = error
+                job.error_message = error
             if output_data is not None:
                 job.output_data = output_data
             if output_file is not None:
-                job.output_file = output_file
+                job.output_file_path = output_file
             if celery_task_id is not None:
                 job.celery_task_id = celery_task_id
             
-            # Set timestamps
-            if status == JobStatus.RUNNING and not job.started_at:
-                job.started_at = datetime.utcnow()
+            # Set timestamps based on status
+            if status == JobStatus.QUEUED and not job.queued_at:
+                job.queued_at = utc_now()
+            elif status == JobStatus.RUNNING and not job.started_at:
+                job.started_at = utc_now()
             elif status in (JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED):
-                job.completed_at = datetime.utcnow()
+                job.completed_at = utc_now()
+                # Calculate execution time
+                if job.started_at:
+                    job.execution_time_seconds = int(
+                        (job.completed_at - job.started_at).total_seconds()
+                    )
             
             db.commit()
             logger.info(f"Job {job_id} status updated to {status.value}")
@@ -156,10 +199,12 @@ class DBClient:
             return [
                 {
                     "id": job.id,
+                    "job_id": job.job_id,
                     "pipeline_type": job.pipeline_type,
                     "priority": job.priority,
                     "input_data": job.input_data,
-                    "input_file": job.input_file,
+                    "parameters": job.parameters,
+                    "input_file_path": job.input_file_path,
                 }
                 for job in jobs
             ]
@@ -174,13 +219,56 @@ class DBClient:
                 query = query.filter(Job.pipeline_type == pipeline_type)
             
             return query.count()
+    
+    @staticmethod
+    def get_stuck_jobs(threshold: datetime) -> list:
+        """Get jobs that have been running longer than threshold."""
+        with get_db() as db:
+            jobs = db.query(Job).filter(
+                Job.status == JobStatus.RUNNING.value,
+                Job.started_at < threshold
+            ).all()
+            
+            return [
+                {
+                    "id": job.id,
+                    "job_id": job.job_id,
+                    "celery_task_id": job.celery_task_id,
+                    "started_at": job.started_at.isoformat() if job.started_at else None,
+                }
+                for job in jobs
+            ]
+    
+    @staticmethod
+    def get_jobs_before_date(cutoff_date: datetime) -> list:
+        """Get completed/failed jobs before a cutoff date for cleanup."""
+        with get_db() as db:
+            jobs = db.query(Job).filter(
+                Job.status.in_([JobStatus.COMPLETED.value, JobStatus.FAILED.value]),
+                Job.completed_at < cutoff_date
+            ).all()
+            
+            return [
+                {
+                    "id": job.id,
+                    "job_id": job.job_id,
+                    "output_file_path": job.output_file_path,
+                }
+                for job in jobs
+            ]
+    
+    @staticmethod
+    def delete_job(job_id: str) -> bool:
+        """Delete a job by job_id."""
+        with get_db() as db:
+            job = db.query(Job).filter(Job.job_id == job_id).first()
+            if job:
+                db.delete(job)
+                db.commit()
+                logger.info(f"Deleted job {job_id}")
+                return True
+            return False
 
-
-# Create tables (safe to call multiple times)
-try:
-    Base.metadata.create_all(bind=engine)
-except Exception as e:
-    logger.warning(f"Could not create tables: {e}")
 
 # Export client instance
 db_client = DBClient()

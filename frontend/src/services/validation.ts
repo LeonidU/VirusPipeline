@@ -33,8 +33,12 @@ export const validators = {
   },
 
   validateTaskId(taskId: string): boolean {
-    // Task ID format: TASK-XXXXXXXXX (9 alphanumeric characters)
-    return /^TASK-[A-Z0-9]{9}$/.test(taskId);
+    // Support both formats:
+    // - JOB-XXXXXXXXXXXX (12 hex characters) - from backend
+    // - TASK-XXXXXXXXX (9 alphanumeric characters) - legacy/mock format
+    const jobIdPattern = /^JOB-[A-F0-9]{12}$/i;
+    const taskIdPattern = /^TASK-[A-Z0-9]{9}$/i;
+    return jobIdPattern.test(taskId) || taskIdPattern.test(taskId);
   },
 
   validateFileSize(file: File, maxSizeMB: number = 500): boolean {
