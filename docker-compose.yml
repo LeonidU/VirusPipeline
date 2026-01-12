@@ -1,0 +1,155 @@
+# docker-compose.yml
+version: '3.8'
+
+services:
+  postgres:
+    image: postgres:14-alpine
+    container_name: pipeline_postgres
+    environment:
+      POSTGRES_USER: pipeline_user
+      POSTGRES_PASSWORD: pipeline_password
+      POSTGRES_DB: pipeline_db
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    networks:
+      - pipeline_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pipeline_user -d pipeline_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: pipeline_redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - pipeline_network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  minio:
+    image: minio/minio:latest
+    container_name: pipeline_minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    volumes:
+      - minio_data:/data
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    networks:
+      - pipeline_network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: pipeline_backend
+    environment:
+      DATABASE_URL: postgresql://pipeline_user:pipeline_password@postgres:5432/pipeline_db
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      MINIO_ENDPOINT: minio:9000
+    volumes:
+      - ./backend:/app
+    ports:
+      - "8000:8000"
+    depends_on:
+      - postgres
+      - redis
+      - minio
+    networks:
+      - pipeline_network
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+  workers:
+    build:
+      context: ./workers
+      dockerfile: Dockerfile
+    container_name: pipeline_worker
+    environment:
+      DATABASE_URL: postgresql://pipeline_user:pipeline_password@postgres:5432/pipeline_db
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      MINIO_ENDPOINT: minio:9000
+    volumes:
+      - ./workers:/app
+      - ./pipelines:/pipelines
+      - /var/run/docker.sock:/var/run/docker.sock  # Access Docker
+    depends_on:
+      - postgres
+      - redis
+      - minio
+    networks:
+      - pipeline_network
+    command: celery -A app.celery_app worker --loglevel=info --queues=default,pipeline,data_processing,ml_heavy,etl
+
+  celery_beat:
+    build:
+      context: ./workers
+      dockerfile: Dockerfile
+    container_name: pipeline_beat
+    environment:
+      DATABASE_URL: postgresql://pipeline_user:pipeline_password@postgres:5432/pipeline_db
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+    volumes:
+      - ./workers:/app
+    depends_on:
+      - postgres
+      - redis
+    networks:
+      - pipeline_network
+    command: celery -A app.celery_app beat --loglevel=info
+
+  flower:
+    image: mher/flower:0.9.7
+    container_name: pipeline_flower
+    environment:
+      CELERY_BROKER_URL: redis://redis:6379/0
+      FLOWER_PORT: 5555
+    ports:
+      - "5555:5555"
+    depends_on:
+      - redis
+    networks:
+      - pipeline_network
+    command: flower --broker=redis://redis:6379/0 --port=5555
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: pipeline_frontend
+    ports:
+      - "3000:80"
+    networks:
+      - pipeline_network
+    depends_on:
+      - backend
+
+networks:
+  pipeline_network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
+  minio_data:
+

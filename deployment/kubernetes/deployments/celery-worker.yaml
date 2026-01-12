@@ -1,0 +1,66 @@
+
+
+# deployment/kubernetes/deployments/celery-worker.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: celery-worker
+  namespace: pipeline-system
+spec:
+  replicas: 5
+  selector:
+    matchLabels:
+      app: celery-worker
+  template:
+    metadata:
+      labels:
+        app: celery-worker
+    spec:
+      containers:
+      - name: worker
+        image: pipeline-worker:latest
+        command: ['celery', '-A', 'app.celery_app', 'worker', '--loglevel=info', '--queues=default,pipeline,data_processing,ml_heavy,etl']
+        envFrom:
+        - configMapRef:
+            name: pipeline-config
+        - secretRef:
+            name: pipeline-secrets
+        resources:
+          requests:
+            memory: "512Mi"
+            cpu: "500m"
+          limits:
+            memory: "1Gi"
+            cpu: "1000m"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: celery-beat
+  namespace: pipeline-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: celery-beat
+  template:
+    metadata:
+      labels:
+        app: celery-beat
+    spec:
+      containers:
+      - name: beat
+        image: pipeline-worker:latest
+        command: ['celery', '-A', 'app.celery_app', 'beat', '--loglevel=info']
+        envFrom:
+        - configMapRef:
+            name: pipeline-config
+        - secretRef:
+            name: pipeline-secrets
+        resources:
+          requests:
+            memory: "128Mi"
+            cpu: "100m"
+          limits:
+            memory: "256Mi"
+            cpu: "200m"

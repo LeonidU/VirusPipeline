@@ -1,0 +1,88 @@
+
+
+# deployment/helm/pipeline-system/values.yaml
+replicaCount:
+  backend: 3
+  worker: 5
+  beat: 1
+
+image:
+  backend:
+    repository: pipeline-backend
+    tag: latest
+    pullPolicy: IfNotPresent
+  worker:
+    repository: pipeline-worker
+    tag: latest
+    pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  port: 8000
+
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+  hosts:
+    - host: api.pipeline-system.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - secretName: pipeline-tls
+      hosts:
+        - api.pipeline-system.example.com
+
+resources:
+  backend:
+    limits:
+      cpu: 500m
+      memory: 512Mi
+    requests:
+      cpu: 250m
+      memory: 256Mi
+  worker:
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+    requests:
+      cpu: 500m
+      memory: 512Mi
+
+autoscaling:
+  enabled: true
+  minReplicas:
+    backend: 3
+    worker: 5
+  maxReplicas:
+    backend: 10
+    worker: 20
+  targetCPUUtilizationPercentage: 70
+  targetMemoryUtilizationPercentage: 80
+
+postgresql:
+  auth:
+    username: pipeline_user
+    password: changeme
+    database: pipeline_db
+  persistence:
+    enabled: true
+    size: 10Gi
+
+redis:
+  auth:
+    enabled: false
+  master:
+    persistence:
+      enabled: true
+      size: 2Gi
+
+minio:
+  auth:
+    rootUser: minioadmin
+    rootPassword: changeme
+  persistence:
+    enabled: true
+    size: 20Gi

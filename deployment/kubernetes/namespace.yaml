@@ -1,0 +1,7 @@
+# deployment/kubernetes/namespace.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pipeline-system
+  labels:
+    name: pipeline-system
