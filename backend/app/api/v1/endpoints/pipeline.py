@@ -1,4 +1,8 @@
 # backend/app/api/v1/endpoints/pipeline.py
+"""
+Pipeline submission and management endpoints.
+"""
+
 import logging
 import json
 import uuid
@@ -10,7 +14,6 @@ from app.db.session import get_db
 from app.services.job_service import JobService
 from app.services.storage_service import get_storage_service, StorageService
 from app.schemas.pipeline import PipelineSubmit, PipelineResponse, SubmitResponse, ApiResponseWrapper
-from app.schemas.job import JobResponse, JobCreate
 from app.models.job import JobPriority, JobStatus
 from app.core.exceptions import PipelineNotFoundException
 from app.core.config import settings

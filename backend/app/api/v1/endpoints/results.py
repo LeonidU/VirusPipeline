@@ -1,239 +1,150 @@
 # backend/app/api/v1/endpoints/results.py
+"""
+Results retrieval endpoints.
+"""
+
 import logging
-import json
 from typing import Optional
-from io import BytesIO
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
-from app.db.session import get_db
-from app.services.job_service import JobService
-from app.services.storage_service import get_storage_service
-from app.models.job import JobStatus
-from app.core.config import settings
 
-router = APIRouter()
+from app.db.session import get_db
+from app.models.job import Job, JobStatus
+from app.services.storage_service import get_storage_service
+from app.schemas.job import GetResultsResponse
+
 logger = logging.getLogger(__name__)
 
-
-@router.get("/{task_id}")
-async def get_results(task_id: str, db: Session = Depends(get_db)):
-    """
-    Get results for a completed pipeline job.
-    
-    Returns virus identification results and phylogenetic data.
-    """
-    job_service = JobService(db)
-    job = job_service.get_job(task_id)
-    
-    if not job:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Job {task_id} not found"
-        )
-    
-    if job.status != JobStatus.COMPLETED:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Job is not completed. Current status: {job.status.value}"
-        )
-    
-    # Get output data from job or fetch from storage
-    output_data = job.output_data or {}
-    
-    # If output file path exists, try to load results from storage
-    if job.output_file_path and not output_data:
-        try:
-            storage_service = get_storage_service()
-            result_bytes = storage_service.download_file(
-                bucket=settings.MINIO_OUTPUT_BUCKET,
-                object_name=job.output_file_path
-            )
-            output_data = json.loads(result_bytes.decode('utf-8'))
-        except Exception as e:
-            logger.error(f"Failed to load results from storage: {e}")
-    
-    # Format response for frontend
-    return {
-        "success": True,
-        "data": {
-            "taskId": task_id,
-            "viruses": output_data.get("viruses", []),
-            "phylogeneticData": output_data.get("phylogeneticData", output_data.get("phylogenetic_data"))
-        }
-    }
+router = APIRouter(prefix="/results", tags=["results"])
 
 
-@router.get("/{task_id}/download")
-async def download_results(
-    task_id: str,
-    format: str = Query(default="csv", enum=["csv", "json", "pdf"]),
+@router.get("/{job_id}")
+async def get_results(
+    job_id: str,
     db: Session = Depends(get_db)
 ):
     """
-    Download results in specified format.
-    
-    Supported formats:
-    - csv: Comma-separated values
-    - json: JSON format
-    - pdf: PDF report (if available)
+    Get results for a completed job.
     """
-    job_service = JobService(db)
-    job = job_service.get_job(task_id)
+    job = db.query(Job).filter(Job.job_id == job_id).first()
     
     if not job:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Job {task_id} not found"
-        )
+        raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
     
-    if job.status != JobStatus.COMPLETED:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Job is not completed. Current status: {job.status.value}"
-        )
+    status_value = job.status.value if hasattr(job.status, 'value') else str(job.status)
     
-    output_data = job.output_data or {}
-    
-    # Try to load from storage if not in database
-    if job.output_file_path and not output_data:
-        try:
-            storage_service = get_storage_service()
-            result_bytes = storage_service.download_file(
-                bucket=settings.MINIO_OUTPUT_BUCKET,
-                object_name=job.output_file_path
-            )
-            output_data = json.loads(result_bytes.decode('utf-8'))
-        except Exception as e:
-            logger.error(f"Failed to load results from storage: {e}")
-    
-    viruses = output_data.get("viruses", [])
-    
-    if format == "csv":
-        # Generate CSV content
-        csv_lines = ["Species,Confidence,Coverage,Mutations"]
-        for virus in viruses:
-            csv_lines.append(
-                f"{virus.get('species', '')},{virus.get('confidence', '')},{virus.get('coverage', '')},{virus.get('mutations', '')}"
-            )
-        content = "\n".join(csv_lines)
-        
-        return StreamingResponse(
-            BytesIO(content.encode('utf-8')),
-            media_type="text/csv",
-            headers={
-                "Content-Disposition": f"attachment; filename={task_id}_results.csv"
-            }
-        )
-    
-    elif format == "json":
-        content = json.dumps(output_data, indent=2)
-        
-        return StreamingResponse(
-            BytesIO(content.encode('utf-8')),
-            media_type="application/json",
-            headers={
-                "Content-Disposition": f"attachment; filename={task_id}_results.json"
-            }
-        )
-    
-    elif format == "pdf":
-        # PDF generation would require additional libraries
-        # For now, return a placeholder or check if PDF exists in storage
-        raise HTTPException(
-            status_code=status.HTTP_501_NOT_IMPLEMENTED,
-            detail="PDF export is not yet implemented"
-        )
-    
-    else:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Unsupported format: {format}"
-        )
-
-
-@router.get("/{task_id}/files")
-async def list_result_files(task_id: str, db: Session = Depends(get_db)):
-    """List all result files for a job"""
-    job_service = JobService(db)
-    job = job_service.get_job(task_id)
-    
-    if not job:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Job {task_id} not found"
-        )
-    
-    storage_service = get_storage_service()
-    
-    # List files in output bucket for this job
-    files = storage_service.list_files(
-        bucket=settings.MINIO_OUTPUT_BUCKET,
-        prefix=f"{task_id}/"
-    )
-    
-    return {
-        "success": True,
-        "data": {
-            "taskId": task_id,
-            "files": files
-        }
+    # Build response
+    result_data = {
+        "taskId": job_id,
+        "status": status_value,
+        "pipelineType": job.pipeline_type,
+        "result": job.result,
+        "error": job.error_message if job.status == JobStatus.FAILED else None
     }
+    
+    # Add execution time if completed
+    if job.started_at and job.completed_at:
+        execution_time = (job.completed_at - job.started_at).total_seconds()
+        result_data["executionTime"] = round(execution_time, 2)
+    
+    # Add output files if available
+    if job.output_path:
+        result_data["outputPath"] = job.output_path
+    
+    return result_data
 
 
-@router.get("/{task_id}/files/{filename:path}")
+@router.get("/{job_id}/files")
+async def list_result_files(
+    job_id: str,
+    db: Session = Depends(get_db)
+):
+    """
+    List output files for a job.
+    """
+    job = db.query(Job).filter(Job.job_id == job_id).first()
+    
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+    
+    if not job.output_path:
+        return {"files": []}
+    
+    try:
+        storage_service = get_storage_service()
+        files = storage_service.list_files(job.output_path)
+        return {"files": files}
+    except Exception as e:
+        logger.error(f"Failed to list files for job {job_id}: {e}")
+        return {"files": [], "error": str(e)}
+
+
+@router.get("/{job_id}/files/{filename}")
 async def download_result_file(
-    task_id: str,
+    job_id: str,
     filename: str,
     db: Session = Depends(get_db)
 ):
-    """Download a specific result file"""
-    job_service = JobService(db)
-    job = job_service.get_job(task_id)
+    """
+    Download a specific output file.
+    """
+    job = db.query(Job).filter(Job.job_id == job_id).first()
     
     if not job:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Job {task_id} not found"
-        )
+        raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
     
-    storage_service = get_storage_service()
-    object_name = f"{task_id}/{filename}"
-    
-    if not storage_service.file_exists(settings.MINIO_OUTPUT_BUCKET, object_name):
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"File {filename} not found"
-        )
+    if not job.output_path:
+        raise HTTPException(status_code=404, detail="No output files available")
     
     try:
-        file_data = storage_service.download_file(
-            bucket=settings.MINIO_OUTPUT_BUCKET,
-            object_name=object_name
-        )
-        
-        # Determine content type based on extension
-        content_type = "application/octet-stream"
-        if filename.endswith('.json'):
-            content_type = "application/json"
-        elif filename.endswith('.csv'):
-            content_type = "text/csv"
-        elif filename.endswith('.txt'):
-            content_type = "text/plain"
-        elif filename.endswith('.html'):
-            content_type = "text/html"
+        storage_service = get_storage_service()
+        file_path = f"{job.output_path}/{filename}"
+        file_data = storage_service.get_file(file_path)
         
         return StreamingResponse(
-            BytesIO(file_data),
-            media_type=content_type,
-            headers={
-                "Content-Disposition": f"attachment; filename={filename}"
-            }
+            iter([file_data]),
+            media_type="application/octet-stream",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'}
         )
-        
     except Exception as e:
-        logger.error(f"Failed to download file {filename}: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to download file: {str(e)}"
-        )
+        logger.error(f"Failed to download file {filename} for job {job_id}: {e}")
+        raise HTTPException(status_code=404, detail=f"File not found: {filename}")
+
+
+@router.get("/{job_id}/logs")
+async def get_job_logs(
+    job_id: str,
+    db: Session = Depends(get_db)
+):
+    """
+    Get execution logs for a job.
+    """
+    job = db.query(Job).filter(Job.job_id == job_id).first()
+    
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+    
+    try:
+        storage_service = get_storage_service()
+        log_path = f"pipeline-logs/{job_id}/execution.log"
+        
+        try:
+            log_content = storage_service.get_file(log_path)
+            return {
+                "job_id": job_id,
+                "logs": log_content.decode('utf-8')
+            }
+        except:
+            return {
+                "job_id": job_id,
+                "logs": None,
+                "message": "No logs available"
+            }
+    except Exception as e:
+        logger.error(f"Failed to get logs for job {job_id}: {e}")
+        return {
+            "job_id": job_id,
+            "logs": None,
+            "error": str(e)
+        }

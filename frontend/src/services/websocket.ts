@@ -1,138 +1,242 @@
 // frontend/src/services/websocket.ts
-import { JobStatus } from '../types/job';
+/**
+ * WebSocket service for real-time job status updates.
+ * Uses event-based pattern with on/off methods.
+ */
 
-export class WebSocketService {
-  private ws: WebSocket | null = null;
+type EventType = 'status_update' | 'progress_update' | 'connected' | 'disconnected' | 'error';
+type EventCallback = (data: any) => void;
+
+class WebSocketService {
+  private socket: WebSocket | null = null;
+  private jobId: string | null = null;
+  private eventListeners: Map<EventType, Set<EventCallback>> = new Map();
   private reconnectAttempts = 0;
   private maxReconnectAttempts = 5;
-  private reconnectDelay = 1000;
-  private listeners: Map<string, Set<(data: any) => void>> = new Map();
-  private isIntentionallyClosed = false;
+  private reconnectTimeout: NodeJS.Timeout | null = null;
+  private heartbeatInterval: NodeJS.Timeout | null = null;
 
-  constructor(private wsUrl: string = import.meta.env.VITE_WS_URL || 'ws://localhost:8000') {}
+  constructor() {
+    // Initialize event listener maps
+    this.eventListeners.set('status_update', new Set());
+    this.eventListeners.set('progress_update', new Set());
+    this.eventListeners.set('connected', new Set());
+    this.eventListeners.set('disconnected', new Set());
+    this.eventListeners.set('error', new Set());
+  }
 
-  connect(taskId: string): void {
-    if (this.ws?.readyState === WebSocket.OPEN) {
+  /**
+   * Get the WebSocket URL for a job
+   */
+  private getWebSocketUrl(jobId: string): string {
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const host = process.env.REACT_APP_WS_HOST || 'localhost:8000';
+    return `${protocol}//${host}/ws/tasks/${jobId}`;
+  }
+
+  /**
+   * Connect to WebSocket for a specific job
+   */
+  connect(jobId: string): void {
+    // Don't reconnect if already connected to the same job
+    if (this.socket?.readyState === WebSocket.OPEN && this.jobId === jobId) {
       return;
     }
 
-    this.isIntentionallyClosed = false;
-    this.ws = new WebSocket(`${this.wsUrl}/ws/tasks/${taskId}`);
+    // Disconnect existing connection if connecting to a different job
+    if (this.socket && this.jobId !== jobId) {
+      this.disconnect();
+    }
 
-    this.ws.onopen = () => {
-      console.log('WebSocket connected');
-      this.reconnectAttempts = 0;
-      this.notifyListeners('open', { taskId });
-    };
+    this.jobId = jobId;
+    const url = this.getWebSocketUrl(jobId);
+    console.log(`[WebSocket] Connecting to ${url}`);
 
-    this.ws.onmessage = (event) => {
-      try {
-        const data = JSON.parse(event.data);
-        this.notifyListeners('message', data);
-        
-        if (data.type === 'status_update') {
-          this.notifyListeners('status_update', data);
-        } else if (data.type === 'progress_update') {
-          this.notifyListeners('progress_update', data);
-        } else if (data.type === 'error') {
-          this.notifyListeners('error', data);
-        } else if (data.type === 'completed') {
-          this.notifyListeners('completed', data);
+    try {
+      this.socket = new WebSocket(url);
+
+      this.socket.onopen = () => {
+        console.log(`[WebSocket] Connected to job ${jobId}`);
+        this.reconnectAttempts = 0;
+        this.startHeartbeat();
+        this.emit('connected', { jobId });
+      };
+
+      this.socket.onmessage = (event) => {
+        try {
+          const data = JSON.parse(event.data);
+          console.log('[WebSocket] Received:', data);
+          
+          // Map message types to events
+          if (data.type === 'job_update') {
+            // Emit status update
+            this.emit('status_update', {
+              status: data.status,
+              message: data.message,
+              progress: data.progress,
+              result: data.result,
+              error: data.error
+            });
+            
+            // Also emit progress update if progress is included
+            if (data.progress !== undefined) {
+              this.emit('progress_update', { progress: data.progress });
+            }
+          } else if (data.type === 'connected') {
+            this.emit('connected', data);
+          } else if (data.type === 'heartbeat' || data.type === 'pong') {
+            // Heartbeat received, connection is alive
+          }
+        } catch (err) {
+          console.error('[WebSocket] Failed to parse message:', event.data, err);
         }
-      } catch (error) {
-        console.error('Failed to parse WebSocket message:', error);
-      }
-    };
+      };
 
-    this.ws.onerror = (error) => {
-      console.error('WebSocket error:', error);
-      this.notifyListeners('error', error);
-    };
+      this.socket.onerror = (error) => {
+        console.error('[WebSocket] Error:', error);
+        this.emit('error', { error });
+      };
 
-    this.ws.onclose = () => {
-      console.log('WebSocket disconnected');
-      this.notifyListeners('close', null);
-      
-      if (!this.isIntentionallyClosed) {
-        this.attemptReconnect(taskId);
-      }
-    };
-  }
-
-  private attemptReconnect(taskId: string): void {
-    if (this.reconnectAttempts < this.maxReconnectAttempts) {
-      this.reconnectAttempts++;
-      const delay = this.reconnectDelay * Math.pow(2, this.reconnectAttempts - 1); // Exponential backoff
-      
-      setTimeout(() => {
-        console.log(`Attempting to reconnect... (${this.reconnectAttempts}/${this.maxReconnectAttempts})`);
-        this.connect(taskId);
-      }, delay);
-    } else {
-      console.error('Max reconnection attempts reached');
-      this.notifyListeners('max_reconnect_failed', null);
+      this.socket.onclose = (event) => {
+        console.log(`[WebSocket] Closed: code=${event.code}, reason=${event.reason}`);
+        this.stopHeartbeat();
+        this.emit('disconnected', { code: event.code, reason: event.reason });
+        
+        // Only reconnect if not a clean close
+        if (event.code !== 1000 && this.reconnectAttempts < this.maxReconnectAttempts) {
+          this.scheduleReconnect();
+        }
+      };
+    } catch (err) {
+      console.error('[WebSocket] Connection error:', err);
+      this.emit('error', { error: err });
+      this.scheduleReconnect();
     }
   }
 
+  /**
+   * Register an event listener
+   */
+  on(event: EventType, callback: EventCallback): void {
+    const listeners = this.eventListeners.get(event);
+    if (listeners) {
+      listeners.add(callback);
+    }
+  }
+
+  /**
+   * Remove an event listener
+   */
+  off(event: EventType, callback: EventCallback): void {
+    const listeners = this.eventListeners.get(event);
+    if (listeners) {
+      listeners.delete(callback);
+    }
+  }
+
+  /**
+   * Emit an event to all listeners
+   */
+  private emit(event: EventType, data: any): void {
+    const listeners = this.eventListeners.get(event);
+    if (listeners) {
+      listeners.forEach((callback) => {
+        try {
+          callback(data);
+        } catch (err) {
+          console.error(`[WebSocket] Error in ${event} callback:`, err);
+        }
+      });
+    }
+  }
+
+  /**
+   * Schedule a reconnection attempt
+   */
+  private scheduleReconnect(): void {
+    if (this.reconnectTimeout) {
+      clearTimeout(this.reconnectTimeout);
+    }
+
+    const delay = Math.min(1000 * Math.pow(2, this.reconnectAttempts), 30000);
+    this.reconnectAttempts++;
+
+    console.log(`[WebSocket] Scheduling reconnect attempt ${this.reconnectAttempts} in ${delay}ms`);
+
+    this.reconnectTimeout = setTimeout(() => {
+      if (this.jobId) {
+        this.connect(this.jobId);
+      }
+    }, delay);
+  }
+
+  /**
+   * Start heartbeat to keep connection alive
+   */
+  private startHeartbeat(): void {
+    this.stopHeartbeat();
+    
+    this.heartbeatInterval = setInterval(() => {
+      if (this.socket?.readyState === WebSocket.OPEN) {
+        this.socket.send(JSON.stringify({ type: 'ping' }));
+      }
+    }, 25000);
+  }
+
+  /**
+   * Stop heartbeat
+   */
+  private stopHeartbeat(): void {
+    if (this.heartbeatInterval) {
+      clearInterval(this.heartbeatInterval);
+      this.heartbeatInterval = null;
+    }
+  }
+
+  /**
+   * Disconnect from WebSocket
+   */
   disconnect(): void {
-    this.isIntentionallyClosed = true;
-    if (this.ws) {
-      this.ws.close();
-      this.ws = null;
+    console.log('[WebSocket] Disconnecting');
+    
+    this.stopHeartbeat();
+    
+    if (this.reconnectTimeout) {
+      clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = null;
     }
-    this.listeners.clear();
+
+    if (this.socket) {
+      this.socket.close(1000, 'Client disconnect');
+      this.socket = null;
+    }
+
+    this.jobId = null;
     this.reconnectAttempts = 0;
   }
 
-  on(event: string, callback: (data: any) => void): void {
-    if (!this.listeners.has(event)) {
-      this.listeners.set(event, new Set());
-    }
-    this.listeners.get(event)?.add(callback);
-  }
-
-  off(event: string, callback: (data: any) => void): void {
-    this.listeners.get(event)?.delete(callback);
-    
-    // Clean up empty listener sets
-    if (this.listeners.get(event)?.size === 0) {
-      this.listeners.delete(event);
-    }
-  }
-
-  private notifyListeners(event: string, data: any): void {
-    this.listeners.get(event)?.forEach(callback => {
-      try {
-        callback(data);
-      } catch (error) {
-        console.error(`Error in WebSocket listener for event ${event}:`, error);
-      }
-    });
-  }
-
-  send(data: any): void {
-    if (this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(data));
-    } else {
-      console.error('WebSocket is not connected');
-      this.notifyListeners('send_error', { error: 'WebSocket not connected', data });
-    }
-  }
-
-  getReadyState(): number | null {
-    return this.ws?.readyState ?? null;
-  }
-
+  /**
+   * Check if connected
+   */
   isConnected(): boolean {
-    return this.ws?.readyState === WebSocket.OPEN;
+    return this.socket?.readyState === WebSocket.OPEN;
   }
 
-  getReconnectAttempts(): number {
-    return this.reconnectAttempts;
+  /**
+   * Send a message
+   */
+  send(data: any): void {
+    if (this.socket?.readyState === WebSocket.OPEN) {
+      this.socket.send(JSON.stringify(data));
+    } else {
+      console.warn('[WebSocket] Cannot send - not connected');
+    }
   }
 }
 
-// Create a singleton instance
-const websocketService = new WebSocketService();
+// Export singleton instance
+const websocket = new WebSocketService();
+export default websocket;
 
-export default websocketService;
+// Also export the class for testing
+export { WebSocketService };
