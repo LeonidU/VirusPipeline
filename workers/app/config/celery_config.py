@@ -10,6 +10,9 @@ class CeleryConfig:
     broker_url = os.getenv('CELERY_BROKER_URL', 'redis://redis:6379/0')
     result_backend = os.getenv('CELERY_RESULT_BACKEND', 'redis://redis:6379/1')
     
+    # Connection retry settings (fixes deprecation warning)
+    broker_connection_retry_on_startup = True
+    
     # Task settings
     task_serializer = 'json'
     accept_content = ['json']

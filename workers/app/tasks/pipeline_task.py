@@ -1,4 +1,6 @@
 # workers/app/tasks/pipeline_task.py
+"""Pipeline execution tasks."""
+
 import logging
 import json
 import subprocess
@@ -8,7 +10,13 @@ from celery import shared_task, current_app
 from celery.exceptions import Terminated
 from datetime import datetime
 
-logger = logging.getLogger(__name__)
+from app.utils.db_client import DBClient, JobStatus
+from app.utils.logger import get_logger
+
+logger = get_logger(__name__)
+
+# Initialize DB client
+db_client = DBClient()
 
 
 @shared_task(name='pipeline_tasks.cancel_pipeline', bind=True)
@@ -29,8 +37,8 @@ def cancel_pipeline(self, job_id: str, task_id: str) -> Dict[str, Any]:
         # Revoke the task
         current_app.control.revoke(task_id, terminate=True, signal='SIGTERM')
         
-        # Update job status to cancelled
-        update_job_status(job_id, "cancelled")
+        # Update job status to cancelled using DBClient
+        db_client.update_job_status(job_id, JobStatus.CANCELLED, message="Cancelled by user")
         
         logger.info(f"Successfully cancelled job {job_id}")
         return {
@@ -75,8 +83,13 @@ def execute_pipeline(
     logger.info(f"Starting pipeline execution: {job_id}, type: {pipeline_type}")
     
     try:
-        # Update job status to RUNNING
-        update_job_status(job_id, "running")
+        # Store the Celery task ID for potential cancellation
+        db_client.update_job_status(
+            job_id, 
+            JobStatus.RUNNING, 
+            message="Pipeline started",
+            celery_task_id=self.request.id
+        )
         
         # Get storage configuration from environment
         import os
@@ -98,12 +111,28 @@ def execute_pipeline(
                 job_id=job_id
             )
         
+        # Update progress
+        db_client.update_job_status(
+            job_id, 
+            JobStatus.RUNNING, 
+            message="Running pipeline",
+            progress=20
+        )
+        
         # Run Docker container based on pipeline type
         result = run_docker_pipeline(
             pipeline_type=pipeline_type,
             input_path=local_input_path,
             parameters=parameters or {},
             job_id=job_id
+        )
+        
+        # Update progress
+        db_client.update_job_status(
+            job_id, 
+            JobStatus.RUNNING, 
+            message="Uploading results",
+            progress=80
         )
         
         # Upload results to MinIO
@@ -118,12 +147,14 @@ def execute_pipeline(
                 job_id=job_id
             )
         
-        # Update job with results
-        update_job_status(
+        # Update job with results - COMPLETED
+        db_client.update_job_status(
             job_id=job_id,
-            status="completed",
+            status=JobStatus.COMPLETED,
+            message="Pipeline completed successfully",
+            progress=100,
             output_data=result.get("data", {}),
-            output_file_path=output_file_path
+            output_file=output_file_path
         )
         
         logger.info(f"Pipeline execution completed: {job_id}")
@@ -135,70 +166,13 @@ def execute_pipeline(
         
     except Exception as e:
         logger.error(f"Pipeline execution failed: {job_id}, error: {e}")
-        update_job_status(
+        db_client.update_job_status(
             job_id=job_id,
-            status="failed",
-            error_message=str(e)
+            status=JobStatus.FAILED,
+            error=str(e),
+            message=f"Pipeline failed: {str(e)}"
         )
         raise
-
-
-def update_job_status(
-    job_id: str,
-    status: str,
-    output_data: Optional[Dict] = None,
-    output_file_path: Optional[str] = None,
-    error_message: Optional[str] = None
-):
-    """Update job status in database"""
-    import os
-    from sqlalchemy import create_engine
-    from sqlalchemy.orm import sessionmaker
-    
-    database_url = os.getenv('DATABASE_URL')
-    if not database_url:
-        logger.warning("DATABASE_URL not set, skipping status update")
-        return
-    
-    try:
-        engine = create_engine(database_url)
-        Session = sessionmaker(bind=engine)
-        session = Session()
-        
-        # Import here to avoid circular imports
-        from app.models.job import Job, JobStatus
-        
-        job = session.query(Job).filter(Job.job_id == job_id).first()
-        if job:
-            status_map = {
-                "running": JobStatus.RUNNING,
-                "completed": JobStatus.COMPLETED,
-                "failed": JobStatus.FAILED
-            }
-            job.status = status_map.get(status, JobStatus.RUNNING)
-            
-            if status == "running":
-                job.started_at = datetime.utcnow()
-            elif status in ["completed", "failed"]:
-                job.completed_at = datetime.utcnow()
-                if job.started_at:
-                    job.execution_time_seconds = int(
-                        (job.completed_at - job.started_at).total_seconds()
-                    )
-            
-            if output_data:
-                job.output_data = output_data
-            if output_file_path:
-                job.output_file_path = output_file_path
-            if error_message:
-                job.error_message = error_message
-            
-            session.commit()
-        
-        session.close()
-        
-    except Exception as e:
-        logger.error(f"Failed to update job status: {e}")
 
 
 def download_from_minio(

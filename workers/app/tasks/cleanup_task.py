@@ -2,7 +2,7 @@
 """Cleanup and maintenance tasks."""
 
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Dict, Any
 
 from app.celery_app import celery_app
@@ -25,7 +25,7 @@ def cleanup_old_jobs(days: int = 30) -> Dict[str, Any]:
         storage_client = StorageClient()
         
         # Clean up jobs older than specified days
-        cutoff_date = datetime.utcnow() - timedelta(days=days)
+        cutoff_date = datetime.now(timezone.utc) - timedelta(days=days)
         
         # Get old completed/failed jobs
         old_jobs = db_client.get_jobs_before_date(cutoff_date) if hasattr(db_client, 'get_jobs_before_date') else []
@@ -34,19 +34,19 @@ def cleanup_old_jobs(days: int = 30) -> Dict[str, Any]:
         for job in old_jobs:
             try:
                 # Delete associated files from storage
-                if job.get('output_file'):
+                if job.get('output_file_path'):
                     try:
-                        storage_client.delete_file(job['output_file'])
+                        storage_client.delete_file(job['output_file_path'])
                     except Exception as e:
                         logger.warning(f"Failed to delete output file: {e}")
                 
                 # Delete job record if method exists
                 if hasattr(db_client, 'delete_job'):
-                    db_client.delete_job(job['id'])
+                    db_client.delete_job(job['job_id'])
                     cleaned_count += 1
                     
             except Exception as e:
-                logger.error(f"Failed to clean job {job.get('id')}: {e}")
+                logger.error(f"Failed to clean job {job.get('job_id')}: {e}")
         
         logger.info(f"Cleaned up {cleaned_count} old jobs")
         return {"jobs_cleaned": cleaned_count}
