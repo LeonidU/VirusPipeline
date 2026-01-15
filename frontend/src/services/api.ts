@@ -1,166 +1,274 @@
 // frontend/src/services/api.ts
-import axios from 'axios';
-import {
-  SubmitPipelineResponse,
-  TaskStatusResponse,
-  GetResultsResponse,
-  ApiResponse,
-  ApiError
-} from '../types/api';
-import { PipelineParameters } from '../types/pipeline';
+/**
+ * API service for Pipeline System backend.
+ */
 
-const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+import axios, { AxiosInstance } from 'axios';
 
-const apiClient = axios.create({
-  baseURL: `${API_BASE_URL}/api/v1`,
+// API base URL
+const API_BASE_URL = process.env.REACT_APP_API_URL || 'http://localhost:8000/api/v1';
+
+// Create axios instance
+const axiosInstance: AxiosInstance = axios.create({
+  baseURL: API_BASE_URL,
+  timeout: 30000,
   headers: {
     'Content-Type': 'application/json',
   },
 });
 
-// Request interceptor
-apiClient.interceptors.request.use(
-  (config) => {
-    // Add auth token if available
-    const token = localStorage.getItem('authToken');
-    if (token) {
-      config.headers.Authorization = `Bearer ${token}`;
-    }
-    return config;
-  },
-  (error) => Promise.reject(error)
-);
+// Types
+export interface PipelineParameters {
+  pipeline_type?: string;
+  priority?: number;
+  [key: string]: any;
+}
 
-// Response interceptor
-apiClient.interceptors.response.use(
-  (response) => response,
-  (error) => {
-    const apiError: ApiError = {
-      code: error.response?.data?.code || 'UNKNOWN_ERROR',
-      message: error.response?.data?.message || error.response?.data?.detail || 'An unexpected error occurred',
-      details: error.response?.data?.details,
-    };
-    return Promise.reject(apiError);
+export interface SubmitResponse {
+  taskId: string;
+  message: string;
+  status: string;
+}
+
+export interface TaskStatusResponse {
+  taskId?: string;
+  job_id?: string;
+  status: string;
+  progress: number;
+  message?: string;
+  error?: string;
+  result?: any;
+  stage?: string;
+  sequencesProcessed?: number;
+  totalSequences?: number;
+  timeElapsed?: number;
+  started_at?: string;
+  completed_at?: string;
+}
+
+export interface JobResult {
+  taskId: string;
+  status: string;
+  pipelineType: string;
+  result?: any;
+  error?: string;
+  executionTime?: number;
+  outputPath?: string;
+}
+
+export interface PipelineType {
+  id: number;
+  type: string;
+  name: string;
+  description?: string;
+  version: string;
+  is_active: boolean;
+}
+
+// ============================================================
+// Pipeline Functions
+// ============================================================
+
+/**
+ * Submit a pipeline job with file upload
+ */
+export async function submitPipeline(
+  file: File,
+  parameters: PipelineParameters = {}
+): Promise<SubmitResponse> {
+  const formData = new FormData();
+  formData.append('file', file);
+  formData.append('parameters', JSON.stringify(parameters));
+  formData.append('pipeline_type', parameters.pipeline_type || 'virus_identification');
+  formData.append('priority', String(parameters.priority || 2));
+
+  const response = await axiosInstance.post('/pipeline/submit', formData, {
+    headers: {
+      'Content-Type': 'multipart/form-data',
+    },
+  });
+
+  // Handle wrapped response format
+  if (response.data.success && response.data.data) {
+    return response.data.data;
   }
-);
+  
+  return response.data;
+}
 
-export const pipelineApi = {
-  async submitPipeline(file: File, params: PipelineParameters): Promise<SubmitPipelineResponse> {
-    const formData = new FormData();
-    formData.append('file', file);
-    formData.append('parameters', JSON.stringify(params));
-    formData.append('pipeline_type', 'virus_identification');
-    formData.append('priority', '2');
+/**
+ * Get available pipeline types
+ */
+export async function getPipelineTypes(): Promise<PipelineType[]> {
+  const response = await axiosInstance.get('/pipeline/types');
+  return response.data;
+}
 
-    const response = await apiClient.post<ApiResponse<SubmitPipelineResponse>>(
-      '/pipeline/submit',
-      formData,
-      {
-        headers: {
-          'Content-Type': 'multipart/form-data',
-        },
-      }
-    );
-    
-    // Handle both wrapped and unwrapped responses
-    if (response.data.data) {
-      return response.data.data;
-    }
-    return response.data as unknown as SubmitPipelineResponse;
-  },
+// ============================================================
+// Job/Task Status Functions
+// ============================================================
 
-  async getTaskStatus(taskId: string): Promise<TaskStatusResponse> {
-    const response = await apiClient.get<ApiResponse<TaskStatusResponse>>(
-      `/jobs/${taskId}/status`
-    );
-    
-    if (response.data.data) {
-      return response.data.data;
-    }
-    return response.data as unknown as TaskStatusResponse;
-  },
+/**
+ * Get task status (alias for getJobStatus for frontend compatibility)
+ */
+export async function getTaskStatus(taskId: string): Promise<TaskStatusResponse> {
+  const response = await axiosInstance.get(`/jobs/${taskId}/status`);
+  
+  // Normalize response to include taskId
+  return {
+    taskId: taskId,
+    ...response.data
+  };
+}
 
-  async getResults(taskId: string): Promise<GetResultsResponse> {
-    const response = await apiClient.get<ApiResponse<GetResultsResponse>>(
-      `/results/${taskId}`
-    );
-    
-    if (response.data.data) {
-      return response.data.data;
-    }
-    return response.data as unknown as GetResultsResponse;
-  },
+/**
+ * Get job status
+ */
+export async function getJobStatus(jobId: string): Promise<TaskStatusResponse> {
+  return getTaskStatus(jobId);
+}
 
-  async cancelTask(taskId: string): Promise<void> {
-    await apiClient.post(`/jobs/${taskId}/cancel`);
-  },
+/**
+ * Get full job details
+ */
+export async function getJob(jobId: string): Promise<any> {
+  const response = await axiosInstance.get(`/jobs/${jobId}`);
+  return response.data;
+}
 
-  async downloadResults(taskId: string, format: 'csv' | 'json' | 'pdf' = 'csv'): Promise<Blob> {
-    const response = await apiClient.get(`/results/${taskId}/download`, {
-      params: { format },
-      responseType: 'blob',
-    });
-    return response.data;
-  },
+/**
+ * Cancel a job
+ */
+export async function cancelJob(jobId: string): Promise<any> {
+  const response = await axiosInstance.post(`/jobs/${jobId}/cancel`);
+  return response.data;
+}
+
+/**
+ * Cancel a task (alias for cancelJob)
+ */
+export async function cancelTask(taskId: string): Promise<any> {
+  return cancelJob(taskId);
+}
+
+/**
+ * List jobs
+ */
+export async function listJobs(params?: {
+  status?: string;
+  pipeline_type?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<any> {
+  const response = await axiosInstance.get('/jobs', { params });
+  return response.data;
+}
+
+/**
+ * Get queue status
+ */
+export async function getQueueStatus(): Promise<any> {
+  const response = await axiosInstance.get('/jobs/queue/status');
+  return response.data;
+}
+
+/**
+ * Get job statistics
+ */
+export async function getJobStatistics(): Promise<any> {
+  const response = await axiosInstance.get('/jobs/statistics/summary');
+  return response.data;
+}
+
+// ============================================================
+// Results Functions
+// ============================================================
+
+/**
+ * Get job results
+ */
+export async function getResults(jobId: string): Promise<JobResult> {
+  const response = await axiosInstance.get(`/results/${jobId}`);
+  return response.data;
+}
+
+/**
+ * Get task results (alias for getResults)
+ */
+export async function getTaskResults(taskId: string): Promise<JobResult> {
+  return getResults(taskId);
+}
+
+/**
+ * Get result files list
+ */
+export async function getResultFiles(jobId: string): Promise<{ files: string[] }> {
+  const response = await axiosInstance.get(`/results/${jobId}/files`);
+  return response.data;
+}
+
+/**
+ * Download a result file
+ */
+export async function downloadResultFile(jobId: string, filename: string): Promise<Blob> {
+  const response = await axiosInstance.get(`/results/${jobId}/files/${filename}`, {
+    responseType: 'blob',
+  });
+  return response.data;
+}
+
+/**
+ * Get job logs
+ */
+export async function getJobLogs(jobId: string): Promise<{ job_id: string; logs: string | null }> {
+  const response = await axiosInstance.get(`/results/${jobId}/logs`);
+  return response.data;
+}
+
+// ============================================================
+// Health Check
+// ============================================================
+
+/**
+ * Check API health
+ */
+export async function checkHealth(): Promise<any> {
+  const response = await axiosInstance.get('/monitoring/health');
+  return response.data;
+}
+
+// ============================================================
+// API Object (for compatibility with different import styles)
+// ============================================================
+
+const api = {
+  // Pipeline
+  submitPipeline,
+  getPipelineTypes,
+  
+  // Jobs/Tasks - both naming conventions
+  getTaskStatus,
+  getJobStatus,
+  getJob,
+  cancelJob,
+  cancelTask,
+  listJobs,
+  getQueueStatus,
+  getJobStatistics,
+  
+  // Results
+  getResults,
+  getTaskResults,
+  getResultFiles,
+  downloadResultFile,
+  getJobLogs,
+  
+  // Health
+  checkHealth,
+  
+  // Raw axios instance for custom requests
+  axios: axiosInstance,
 };
 
-// Mock API for development (remove in production)
-export const mockApi = {
-  async submitPipeline(file: File, params: PipelineParameters): Promise<SubmitPipelineResponse> {
-    await new Promise(resolve => setTimeout(resolve, 1000));
-    return { 
-      taskId: 'TASK-' + Math.random().toString(36).substr(2, 9).toUpperCase(),
-      message: 'Pipeline submitted successfully'
-    };
-  },
-
-  async getTaskStatus(taskId: string): Promise<TaskStatusResponse> {
-    await new Promise(resolve => setTimeout(resolve, 500));
-    const statuses = ['queued', 'processing', 'completed'] as const;
-    const randomStatus = statuses[Math.floor(Math.random() * statuses.length)];
-    return {
-      taskId,
-      status: randomStatus,
-      progress: randomStatus === 'queued' ? 0 : randomStatus === 'processing' ? Math.floor(Math.random() * 90) + 10 : 100,
-      message: randomStatus === 'queued' ? 'Task is in queue' : randomStatus === 'processing' ? 'Analyzing genome sequences...' : 'Analysis complete',
-      sequencesProcessed: randomStatus === 'processing' ? Math.floor(Math.random() * 1000) : undefined,
-      totalSequences: randomStatus === 'processing' ? 1000 : undefined,
-    };
-  },
-
-  async getResults(taskId: string): Promise<GetResultsResponse> {
-    await new Promise(resolve => setTimeout(resolve, 500));
-    return {
-      taskId,
-      viruses: [
-        { species: 'SARS-CoV-2', confidence: 98.5, coverage: 95.2, mutations: 12 },
-        { species: 'Influenza A H1N1', confidence: 87.3, coverage: 89.1, mutations: 8 },
-        { species: 'Human Rhinovirus', confidence: 76.2, coverage: 82.5, mutations: 5 },
-        { species: 'Adenovirus Type 2', confidence: 65.8, coverage: 71.3, mutations: 3 },
-      ],
-      phylogeneticData: {
-        nodes: ['Root', 'SARS-CoV-2', 'Influenza A', 'Rhinovirus', 'Adenovirus'],
-        edges: [
-          { from: 'Root', to: 'SARS-CoV-2', distance: 0.15 },
-          { from: 'Root', to: 'Influenza A', distance: 0.23 },
-          { from: 'Root', to: 'Rhinovirus', distance: 0.31 },
-          { from: 'Root', to: 'Adenovirus', distance: 0.42 },
-        ]
-      }
-    };
-  },
-
-  async downloadResults(taskId: string, format: 'csv' | 'json' | 'pdf' = 'csv'): Promise<Blob> {
-    // Mock download - return a blob with sample data
-    const sampleData = format === 'csv' 
-      ? 'Species,Confidence,Coverage,Mutations\nSARS-CoV-2,98.5,95.2,12\n'
-      : '{"taskId":"' + taskId + '","results":"sample"}';
-    return new Blob([sampleData], { type: format === 'csv' ? 'text/csv' : 'application/json' });
-  }
-};
-
-// Use real API - set to false to use mock
-const useMockApi = false;
-const api = useMockApi ? mockApi : pipelineApi;
-
+// Default export
 export default api;

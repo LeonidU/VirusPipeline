@@ -1,9 +1,6 @@
 # backend/app/api/v1/endpoints/__init__.py
-"""API v1 endpoints"""
-from . import pipeline, jobs, monitoring
+"""
+API v1 endpoints package.
 
-__all__ = ["pipeline", "jobs", "monitoring"]
-
-# backend/app/__init__.py
-"""Pipeline System Backend Application"""
-__version__ = "1.0.0"
+Note: Import individually in router.py to avoid circular imports.
+"""

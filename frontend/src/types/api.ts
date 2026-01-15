@@ -1,43 +1,127 @@
 // frontend/src/types/api.ts
-export interface ApiResponse<T> {
-  data: T;
-  status: number;
-  message?: string;
-}
-
-export interface ApiError {
-  code: string;
-  message: string;
-  details?: any;
-}
-
-export interface SubmitPipelineRequest {
-  file: File;
-  parameters: PipelineParameters;
-}
-
-export interface SubmitPipelineResponse {
-  taskId: string;
-  message: string;
-}
-
-export interface TaskStatusRequest {
-  taskId: string;
-}
+/**
+ * API response types for the pipeline system.
+ */
 
 export interface TaskStatusResponse {
-  taskId: string;
-  status: JobStatus;
+  taskId?: string;
+  job_id?: string;
+  status: string;
   progress: number;
-  message: string;
+  message?: string;
+  error?: string;
+  result?: any;
   stage?: string;
   sequencesProcessed?: number;
   totalSequences?: number;
   timeElapsed?: number;
+  started_at?: string;
+  completed_at?: string;
+  created_at?: string;
 }
 
-export interface GetResultsRequest {
+export interface SubmitResponse {
   taskId: string;
+  message: string;
+  status: string;
 }
 
-export interface GetResultsResponse extends JobResults {}
+export interface JobResult {
+  taskId: string;
+  status: string;
+  pipelineType: string;
+  result?: any;
+  viruses?: VirusResult[];
+  phylogeneticTree?: string;
+  phylogeneticData?: PhylogeneticData;
+  outputFiles?: string[];
+  executionTime?: number;
+  error?: string;
+  outputPath?: string;
+}
+
+export interface VirusResult {
+  virus_name?: string;
+  virusName?: string;
+  virus_id?: string;
+  virusId?: string;
+  taxonomy?: string;
+  confidence?: number;
+  coverage?: number;
+  identity?: number;
+  sequence_count?: number;
+  sequenceCount?: number;
+  additional_info?: Record<string, any>;
+}
+
+export interface PhylogeneticData {
+  nodes: PhylogeneticNode[];
+  edges: PhylogeneticEdge[];
+  newick?: string;
+}
+
+export interface PhylogeneticNode {
+  id: string;
+  name: string;
+  type?: string;
+  metadata?: Record<string, any>;
+}
+
+export interface PhylogeneticEdge {
+  source: string;
+  target: string;
+  distance?: number;
+  support?: number;
+}
+
+export interface PipelineType {
+  id: number;
+  type: string;
+  name: string;
+  description?: string;
+  version: string;
+  queue_name?: string;
+  max_concurrent_jobs?: number;
+  max_execution_time?: number;
+  is_active: boolean;
+  default_config?: Record<string, any>;
+  parameter_schema?: Record<string, any>;
+}
+
+export interface QueueStatus {
+  running_jobs: number;
+  queued_jobs: number;
+  queue: QueuePosition[];
+}
+
+export interface QueuePosition {
+  position: number;
+  job_id: string;
+  pipeline_type: string;
+  priority: string;
+  created_at?: string;
+  estimated_wait?: number;
+}
+
+export interface JobStatistics {
+  total_jobs: number;
+  status_counts: Record<string, number>;
+  currently_running: number;
+  in_queue: number;
+  average_execution_time_seconds: number;
+  jobs_by_pipeline?: Record<string, number>;
+  jobs_last_24h?: number;
+  jobs_last_7d?: number;
+}
+
+export interface ApiError {
+  detail: string;
+  status_code?: number;
+}
+
+export interface ApiResponse<T> {
+  success: boolean;
+  data?: T;
+  message?: string;
+  error?: string;
+}

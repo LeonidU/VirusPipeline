@@ -1,84 +1,168 @@
 // frontend/src/hooks/useJobStatus.ts
-import { useState, useEffect, useCallback } from 'react';
-import api from '../services/api';
-import { TaskStatusResponse } from '../types/api';
-import { POLLING_INTERVALS } from '../utils/constants';
+/**
+ * React hook for tracking job status via WebSocket and REST API.
+ * Provides real-time updates with automatic fallback to polling.
+ */
 
-interface UseJobStatusOptions {
-  pollingInterval?: number;
-  autoStart?: boolean;
+import { useState, useEffect, useCallback, useRef } from 'react';
+import { webSocketService, JobUpdate } from '../services/websocket';
+import { api } from '../services/api';
+
+export interface JobStatus {
+  job_id: string;
+  status: string;
+  progress: number;
+  message?: string;
+  error?: string;
+  result?: any;
+  started_at?: string;
+  completed_at?: string;
 }
 
-export const useJobStatus = (
-  taskId: string | null,
+interface UseJobStatusOptions {
+  /** Enable polling as fallback (default: true) */
+  enablePolling?: boolean;
+  /** Polling interval in ms (default: 3000) */
+  pollingInterval?: number;
+  /** Enable WebSocket (default: true) */
+  enableWebSocket?: boolean;
+}
+
+interface UseJobStatusResult {
+  status: JobStatus | null;
+  isLoading: boolean;
+  error: string | null;
+  isConnected: boolean;
+  refetch: () => Promise<void>;
+}
+
+export function useJobStatus(
+  jobId: string | null,
   options: UseJobStatusOptions = {}
-) => {
-  const [status, setStatus] = useState<TaskStatusResponse | null>(null);
-  const [loading, setLoading] = useState(false);
+): UseJobStatusResult {
+  const {
+    enablePolling = true,
+    pollingInterval = 3000,
+    enableWebSocket = true,
+  } = options;
+
+  const [status, setStatus] = useState<JobStatus | null>(null);
+  const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [isPolling, setIsPolling] = useState(false);
+  const [isConnected, setIsConnected] = useState(false);
+  
+  const pollingRef = useRef<NodeJS.Timeout | null>(null);
+  const mountedRef = useRef(true);
 
+  // Fetch status via REST API
   const fetchStatus = useCallback(async () => {
-    if (!taskId) return null;
+    if (!jobId) return;
 
-    setLoading(true);
-    setError(null);
-    
     try {
-      const response = await api.getTaskStatus(taskId);
-      setStatus(response);
-      return response;
+      const response = await api.get(`/jobs/${jobId}/status`);
+      
+      if (mountedRef.current) {
+        setStatus(response.data);
+        setError(null);
+        setIsLoading(false);
+
+        // Stop polling if job is complete
+        if (['COMPLETED', 'FAILED', 'CANCELLED'].includes(response.data.status)) {
+          if (pollingRef.current) {
+            clearInterval(pollingRef.current);
+            pollingRef.current = null;
+          }
+        }
+      }
     } catch (err: any) {
-      setError(err.message || 'Failed to fetch status');
-      return null;
-    } finally {
-      setLoading(false);
+      if (mountedRef.current) {
+        const errorMsg = err.response?.data?.detail || err.message || 'Failed to fetch job status';
+        setError(errorMsg);
+        setIsLoading(false);
+      }
     }
-  }, [taskId]);
+  }, [jobId]);
 
-  const startPolling = useCallback(() => {
-    setIsPolling(true);
-  }, []);
+  // Handle WebSocket updates
+  const handleWebSocketUpdate = useCallback((update: JobUpdate) => {
+    if (update.type === 'connected') {
+      setIsConnected(true);
+      return;
+    }
 
-  const stopPolling = useCallback(() => {
-    setIsPolling(false);
-  }, []);
+    if (update.type === 'job_update' && update.job_id === jobId) {
+      setStatus((prev) => ({
+        job_id: jobId!,
+        status: update.status || prev?.status || 'unknown',
+        progress: update.progress ?? prev?.progress ?? 0,
+        message: update.message,
+        error: update.error,
+        result: update.result,
+      }));
+      setError(null);
+      setIsLoading(false);
 
+      // Stop polling if job is complete
+      if (update.status && ['COMPLETED', 'FAILED', 'CANCELLED'].includes(update.status)) {
+        if (pollingRef.current) {
+          clearInterval(pollingRef.current);
+          pollingRef.current = null;
+        }
+      }
+    }
+  }, [jobId]);
+
+  // Set up WebSocket connection
   useEffect(() => {
-    if (taskId && options.autoStart !== false) {
-      fetchStatus();
-      startPolling();
-    }
+    if (!jobId || !enableWebSocket) return;
+
+    webSocketService.connect(jobId, handleWebSocketUpdate);
 
     return () => {
-      stopPolling();
+      webSocketService.removeCallback(handleWebSocketUpdate);
     };
-  }, [taskId, fetchStatus, startPolling, stopPolling, options.autoStart]);
+  }, [jobId, enableWebSocket, handleWebSocketUpdate]);
 
+  // Set up polling (as fallback or primary if WebSocket disabled)
   useEffect(() => {
-    let intervalId: NodeJS.Timeout;
+    if (!jobId) return;
 
-    if (isPolling && taskId && status?.status !== 'completed' && status?.status !== 'error') {
-      intervalId = setInterval(
-        fetchStatus,
-        options.pollingInterval || POLLING_INTERVALS.STATUS_CHECK
-      );
+    // Initial fetch
+    fetchStatus();
+
+    // Set up polling if enabled
+    if (enablePolling) {
+      pollingRef.current = setInterval(fetchStatus, pollingInterval);
     }
 
     return () => {
-      if (intervalId) {
-        clearInterval(intervalId);
+      if (pollingRef.current) {
+        clearInterval(pollingRef.current);
+        pollingRef.current = null;
       }
     };
-  }, [isPolling, taskId, status, fetchStatus, options.pollingInterval]);
+  }, [jobId, enablePolling, pollingInterval, fetchStatus]);
+
+  // Cleanup on unmount
+  useEffect(() => {
+    mountedRef.current = true;
+    
+    return () => {
+      mountedRef.current = false;
+      if (pollingRef.current) {
+        clearInterval(pollingRef.current);
+      }
+      webSocketService.disconnect();
+    };
+  }, []);
 
   return {
     status,
-    loading,
+    isLoading,
     error,
-    isPolling,
+    isConnected,
     refetch: fetchStatus,
-    startPolling,
-    stopPolling,
   };
-};
+}
+
+export default useJobStatus;
