@@ -27,32 +27,56 @@ async def get_results(
     """
     Get results for a completed job.
     """
-    job = db.query(Job).filter(Job.job_id == job_id).first()
-    
-    if not job:
-        raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
-    
-    status_value = job.status.value if hasattr(job.status, 'value') else str(job.status)
-    
-    # Build response
-    result_data = {
-        "taskId": job_id,
-        "status": status_value,
-        "pipelineType": job.pipeline_type,
-        "result": job.result,
-        "error": job.error_message if job.status == JobStatus.FAILED else None
-    }
-    
-    # Add execution time if completed
-    if job.started_at and job.completed_at:
-        execution_time = (job.completed_at - job.started_at).total_seconds()
-        result_data["executionTime"] = round(execution_time, 2)
-    
-    # Add output files if available
-    if job.output_path:
-        result_data["outputPath"] = job.output_path
-    
-    return result_data
+    try:
+        job = db.query(Job).filter(Job.job_id == job_id).first()
+        
+        if not job:
+            raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+        
+        status_value = job.status.value if hasattr(job.status, 'value') else str(job.status)
+        
+        # Get result data from either output_data or result column
+        result_json = getattr(job, 'output_data', None) or getattr(job, 'result', None) or {}
+        
+        # Extract viruses array from result
+        viruses = None
+        phylogenetic_data = None
+        summary = None
+        
+        if isinstance(result_json, dict):
+            viruses = result_json.get('viruses')
+            phylogenetic_data = result_json.get('phylogeneticData')
+            summary = result_json.get('summary')
+        
+        # Build response with viruses at top level for frontend compatibility
+        result_data = {
+            "taskId": job_id,
+            "status": status_value,
+            "pipelineType": job.pipeline_type,
+            "result": result_json,
+            "viruses": viruses,  # Top-level viruses array for VirusTable
+            "phylogeneticData": phylogenetic_data,
+            "summary": summary,
+            "error": job.error_message if job.status == JobStatus.FAILED else None
+        }
+        
+        # Add execution time if completed
+        if job.started_at and job.completed_at:
+            execution_time = (job.completed_at - job.started_at).total_seconds()
+            result_data["executionTime"] = round(execution_time, 2)
+        
+        # Add output files path if available
+        output_path = getattr(job, 'output_file_path', None) or getattr(job, 'output_path', None)
+        if output_path:
+            result_data["outputPath"] = output_path
+        
+        return result_data
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error getting results for {job_id}: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.get("/{job_id}/files")

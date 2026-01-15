@@ -42,6 +42,10 @@ class Job(Base):
     status = Column(Enum(JobStatus), default=JobStatus.PENDING, nullable=False, index=True)
     priority = Column(Enum(JobPriority), default=JobPriority.NORMAL, nullable=False)
     
+    # Progress tracking (NEW)
+    progress = Column(Integer, default=0)
+    status_message = Column(Text)
+    
     # Execution details
     celery_task_id = Column(String(255), unique=True, index=True)
     worker_name = Column(String(255))
@@ -57,6 +61,7 @@ class Job(Base):
     input_data = Column(JSON)
     parameters = Column(JSON)
     output_data = Column(JSON)
+    result = Column(JSON)  # Store pipeline results
     error_message = Column(Text)
     
     # Resource tracking
@@ -72,6 +77,15 @@ class Job(Base):
     input_file_path = Column(String(500))
     output_file_path = Column(String(500))
     log_file_path = Column(String(500))
+    
+    # Aliases for compatibility
+    @property
+    def input_path(self):
+        return self.input_file_path
+    
+    @property
+    def output_path(self):
+        return self.output_file_path
     
     # Relationships
     parent_job_id = Column(Integer, ForeignKey("jobs.id"))
@@ -100,10 +114,13 @@ class Job(Base):
             "pipeline_name": self.pipeline_name,
             "status": self.status.value if self.status else None,
             "priority": self.priority.value if self.priority else None,
+            "progress": self.progress or 0,
+            "status_message": self.status_message,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "started_at": self.started_at.isoformat() if self.started_at else None,
             "completed_at": self.completed_at.isoformat() if self.completed_at else None,
             "execution_time_seconds": self.execution_time_seconds,
             "retry_count": self.retry_count,
-            "error_message": self.error_message
+            "error_message": self.error_message,
+            "result": self.result
         }

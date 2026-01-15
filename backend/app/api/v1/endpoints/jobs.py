@@ -131,10 +131,11 @@ async def get_job_status(
         if job.status:
             status_value = job.status.value if hasattr(job.status, 'value') else str(job.status)
         
+        # Use getattr for all optional fields to handle missing columns
         return {
             "job_id": job.job_id,
             "status": status_value,
-            "progress": job.progress if job.progress is not None else 0,
+            "progress": getattr(job, 'progress', 0) or 0,
             "message": getattr(job, 'status_message', None),
             "error": getattr(job, 'error_message', None),
             "started_at": job.started_at.isoformat() if job.started_at else None,
@@ -211,11 +212,11 @@ async def get_job(
             "job_id": job.job_id,
             "pipeline_type": job.pipeline_type,
             "status": status_value,
-            "progress": job.progress if job.progress is not None else 0,
+            "progress": getattr(job, 'progress', 0) or 0,
             "status_message": getattr(job, 'status_message', None),
             "error_message": getattr(job, 'error_message', None),
             "input_path": getattr(job, 'input_path', None) or getattr(job, 'input_file_path', None),
-            "output_path": getattr(job, 'output_path', None),
+            "output_path": getattr(job, 'output_path', None) or getattr(job, 'output_file_path', None),
             "parameters": getattr(job, 'parameters', None),
             "result": getattr(job, 'result', None),
             "created_at": job.created_at.isoformat() if job.created_at else None,
@@ -274,7 +275,7 @@ async def list_jobs(
                 "job_id": job.job_id,
                 "pipeline_type": job.pipeline_type,
                 "status": status_value,
-                "progress": job.progress if job.progress is not None else 0,
+                "progress": getattr(job, 'progress', 0) or 0,
                 "created_at": job.created_at.isoformat() if job.created_at else None,
                 "completed_at": job.completed_at.isoformat() if job.completed_at else None
             })
