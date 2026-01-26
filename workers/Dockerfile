@@ -19,15 +19,15 @@ WORKDIR /pipelines
 #Here is code for pipelines
 #COPY ../pipelines/requirements.txt .
 #RUN pip install --no-cache-dir -r requirements.txt
-
+RUN apt-get update && apt-get install -y docker.io && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 
 # Create non-root user
-RUN useradd -m -U appuser && \
-    chown -R appuser:appuser /app && \
-    chown -R appuser:appuser /pipelines
+#RUN useradd -m -U appuser && \
+#    chown -R appuser:appuser /app && \
+#    chown -R appuser:appuser /pipelines
 
-USER appuser
+#USER appuser
 
 # Default command (can be overridden)
 #CMD ["celery", "-A", "app.celery_app", "worker", "--loglevel=info"]
