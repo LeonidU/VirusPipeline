@@ -88,6 +88,7 @@ services:
       CELERY_BROKER_URL: redis://redis:6379/0
       CELERY_RESULT_BACKEND: redis://redis:6379/1
       MINIO_ENDPOINT: minio:9000
+    user: "0:0"
     volumes:
       - ./workers:/app
       - ./pipelines:/pipelines

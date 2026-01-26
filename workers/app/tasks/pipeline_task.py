@@ -236,74 +236,69 @@ def upload_to_minio(
     
     return object_name
 
-
 def run_docker_pipeline(
     pipeline_type: str,
     input_path: Optional[str],
     parameters: Dict[str, Any],
     job_id: str
 ) -> Dict[str, Any]:
-    """
-    Run Docker container for pipeline execution.
-    
-    For the toy service, this simulates virus identification.
-    """
     import os
     import tempfile
-    
-    # Create output directory
+
     output_dir = tempfile.mkdtemp(prefix=f"output_{job_id}_")
     output_path = os.path.join(output_dir, "results.json")
-    
-    # Map pipeline types to Docker images
+
     docker_images = {
         "virus_identification": "virus-identifier:latest",
         "phylogenetic_analysis": "phylogenetics:latest",
         "sequence_alignment": "sequence-aligner:latest"
     }
-    
     image = docker_images.get(pipeline_type, "pipeline-runner:latest")
-    
-    try:
-        # Build Docker command
-        cmd = [
-            "docker", "run", "--rm",
-            "-v", f"{input_path}:/input/data" if input_path else "",
-            "-v", f"{output_dir}:/output",
-            "-e", f"JOB_ID={job_id}",
-            "-e", f"PARAMETERS={json.dumps(parameters)}",
-            image
-        ]
-        
-        # Filter out empty strings
-        cmd = [c for c in cmd if c]
-        
-        logger.info(f"Running Docker command: {' '.join(cmd)}")
-        
-        # For toy service, simulate the execution instead of actually running Docker
-        # In production, uncomment the subprocess.run below
-        # result = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
-        
-        # Simulated toy service response
-        time.sleep(5)  # Simulate processing time
-        
-        result_data = generate_mock_results(pipeline_type, input_path, parameters)
-        
-        # Write results to output file
-        with open(output_path, 'w') as f:
-            json.dump(result_data, f, indent=2)
-        
-        return {
-            "success": True,
-            "output_path": output_path,
-            "data": result_data
-        }
-        
-    except subprocess.TimeoutExpired:
-        raise Exception("Pipeline execution timed out")
-    except Exception as e:
-        logger.error(f"Docker execution failed: {e}")
-        raise
+
+    # ВАЖНО: компактный JSON без пробелов — меньше сюрпризов
+    params_json = json.dumps(parameters or {}, separators=(",", ":"))
+
+    cmd = ["docker", "run", "--rm"]
+
+    # Не добавляем пустых аргументов
+    if input_path:
+        cmd += ["-v", f"{input_path}:/input/data:ro"]
+
+    cmd += [
+        "-v", f"{output_dir}:/output",
+        "-e", f"JOB_ID={job_id}",
+        "-e", f"PARAMETERS={params_json}",
+        "-e", "DATABASE_URL=postgresql://pipeline_user:pipeline_password@postgres:5432/pipeline_db",
+        "--network", "project_pipeline_network",
+        image,
+    ]
+
+    # Явно укажем DOCKER_HOST (иногда помогает при странных окружениях)
+    env = os.environ.copy()
+    env.setdefault("DOCKER_HOST", "unix:///var/run/docker.sock")
+
+    logger.info("Running Docker command: %s", " ".join(cmd))
+
+    result = subprocess.run(cmd, capture_output=True, text=True, env=env)
+
+    # Логи — обязательно, иначе ты не увидишь реальную причину
+    if result.stdout:
+        logger.info("docker stdout:\n%s", result.stdout)
+    if result.stderr:
+        logger.warning("docker stderr:\n%s", result.stderr)
+
+    if result.returncode != 0:
+        raise RuntimeError(f"Docker run failed (code={result.returncode}). Stderr:\n{result.stderr}")
+
+    # TODO: тут у тебя "toy" логика. Если контейнер реально пишет результаты в /output,
+    # то вместо generate_mock_results надо читать output_path или артефакты из output_dir.
+    time.sleep(1)
+    result_data = generate_mock_results(pipeline_type, input_path, parameters)
+
+    with open(output_path, "w") as f:
+        json.dump(result_data, f, indent=2)
+
+    return {"success": True, "output_path": output_path, "data": result_data}
 
 
 def generate_mock_results(
