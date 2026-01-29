@@ -70,11 +70,6 @@ interface FolderInfo {
   last_modified?: string;
 }
 
-interface BucketInfo {
-  name: string;
-  creation_date: string;
-}
-
 // ============================================================
 // Kraken Report Parser
 // ============================================================
@@ -230,58 +225,25 @@ interface MinioFolderSelectorProps {
   loading: boolean;
 }
 
+const BUCKET_NAME = 'pipeline-outputs';
+
 const MinioFolderSelector: React.FC<MinioFolderSelectorProps> = ({ onFolderSelect, loading }) => {
-  const [buckets, setBuckets] = useState<BucketInfo[]>([]);
-  const [selectedBucket, setSelectedBucket] = useState<string>('');
   const [folders, setFolders] = useState<FolderInfo[]>([]);
   const [selectedFolder, setSelectedFolder] = useState<string>('');
-  const [loadingBuckets, setLoadingBuckets] = useState(false);
   const [loadingFolders, setLoadingFolders] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Fetch buckets on mount
+  // Fetch folders on mount
   useEffect(() => {
-    fetchBuckets();
+    fetchFolders();
   }, []);
 
-  // Fetch folders when bucket changes
-  useEffect(() => {
-    if (selectedBucket) {
-      fetchFolders(selectedBucket);
-    } else {
-      setFolders([]);
-    }
-  }, [selectedBucket]);
-
-  const fetchBuckets = async () => {
-    setLoadingBuckets(true);
-    setError(null);
-    try {
-      const response = await fetch(`${API_BASE_URL}/api/v1/storage/buckets`);
-      if (!response.ok) throw new Error('Failed to fetch buckets');
-      const data = await response.json();
-      setBuckets(data.buckets || []);
-      
-      // Auto-select first bucket or common ones
-      if (data.buckets?.length > 0) {
-        const defaultBucket = data.buckets.find((b: BucketInfo) => 
-          b.name === 'pipeline-outputs' || b.name === 'vera-results' || b.name === 'pipeline-data'
-        ) || data.buckets[0];
-        setSelectedBucket(defaultBucket.name);
-      }
-    } catch (err: any) {
-      setError(err.message || 'Failed to connect to storage');
-    } finally {
-      setLoadingBuckets(false);
-    }
-  };
-
-  const fetchFolders = async (bucket: string) => {
+  const fetchFolders = async () => {
     setLoadingFolders(true);
     setError(null);
     setSelectedFolder('');
     try {
-      const response = await fetch(`${API_BASE_URL}/api/v1/storage/folders/${bucket}`);
+      const response = await fetch(`${API_BASE_URL}/api/v1/storage/folders/${BUCKET_NAME}`);
       if (!response.ok) throw new Error('Failed to fetch folders');
       const data = await response.json();
       setFolders(data.folders || []);
@@ -293,8 +255,8 @@ const MinioFolderSelector: React.FC<MinioFolderSelectorProps> = ({ onFolderSelec
   };
 
   const handleLoadResults = () => {
-    if (selectedBucket && selectedFolder) {
-      onFolderSelect(selectedBucket, selectedFolder);
+    if (selectedFolder) {
+      onFolderSelect(BUCKET_NAME, selectedFolder);
     }
   };
 
@@ -323,9 +285,20 @@ const MinioFolderSelector: React.FC<MinioFolderSelectorProps> = ({ onFolderSelec
   return (
     <div className="space-y-4">
       {/* Header */}
-      <div className="flex items-center space-x-2 mb-4">
-        <Database className="w-5 h-5 text-green-600" />
-        <span className="text-lg font-medium text-gray-800">Select Results from MinIO Storage</span>
+      <div className="flex items-center justify-between mb-4">
+        <div className="flex items-center space-x-2">
+          <Database className="w-5 h-5 text-green-600" />
+          <span className="text-lg font-medium text-gray-800">Select Results from Storage</span>
+        </div>
+        <button
+          onClick={fetchFolders}
+          disabled={loadingFolders}
+          className="flex items-center space-x-2 px-3 py-1.5 border border-gray-300 rounded-lg hover:bg-gray-50 transition-colors disabled:opacity-50"
+          title="Refresh folders"
+        >
+          <RefreshCw className={`w-4 h-4 text-gray-600 ${loadingFolders ? 'animate-spin' : ''}`} />
+          <span className="text-sm text-gray-600">Refresh</span>
+        </button>
       </div>
 
       {/* Error Display */}
@@ -334,74 +307,13 @@ const MinioFolderSelector: React.FC<MinioFolderSelectorProps> = ({ onFolderSelec
           <AlertCircle className="w-5 h-5 text-red-500 flex-shrink-0" />
           <span className="text-red-700 text-sm">{error}</span>
           <button 
-            onClick={fetchBuckets}
+            onClick={fetchFolders}
             className="ml-auto text-red-600 hover:text-red-800 text-sm underline"
           >
             Retry
           </button>
         </div>
       )}
-
-      {/* Bucket Selector */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <div>
-          <label className="block text-sm font-medium text-gray-700 mb-2">
-            S3 Bucket
-          </label>
-          <div className="flex space-x-2">
-            <select
-              value={selectedBucket}
-              onChange={(e) => setSelectedBucket(e.target.value)}
-              disabled={loadingBuckets}
-              className="flex-1 border border-gray-300 rounded-lg px-3 py-2 focus:outline-none focus:border-green-500 disabled:bg-gray-100"
-            >
-              <option value="">Select a bucket...</option>
-              {buckets.map((bucket) => (
-                <option key={bucket.name} value={bucket.name}>
-                  {bucket.name}
-                </option>
-              ))}
-            </select>
-            <button
-              onClick={fetchBuckets}
-              disabled={loadingBuckets}
-              className="p-2 border border-gray-300 rounded-lg hover:bg-gray-50 transition-colors disabled:opacity-50"
-              title="Refresh buckets"
-            >
-              <RefreshCw className={`w-5 h-5 text-gray-600 ${loadingBuckets ? 'animate-spin' : ''}`} />
-            </button>
-          </div>
-        </div>
-
-        <div>
-          <label className="block text-sm font-medium text-gray-700 mb-2">
-            Results Folder
-          </label>
-          <div className="flex space-x-2">
-            <select
-              value={selectedFolder}
-              onChange={(e) => setSelectedFolder(e.target.value)}
-              disabled={!selectedBucket || loadingFolders}
-              className="flex-1 border border-gray-300 rounded-lg px-3 py-2 focus:outline-none focus:border-green-500 disabled:bg-gray-100"
-            >
-              <option value="">Select a folder...</option>
-              {folders.map((folder) => (
-                <option key={folder.name} value={folder.name}>
-                  {folder.name} {folder.has_report && folder.has_lca ? '✓' : folder.has_report ? '(report only)' : '(lca only)'}
-                </option>
-              ))}
-            </select>
-            <button
-              onClick={() => selectedBucket && fetchFolders(selectedBucket)}
-              disabled={!selectedBucket || loadingFolders}
-              className="p-2 border border-gray-300 rounded-lg hover:bg-gray-50 transition-colors disabled:opacity-50"
-              title="Refresh folders"
-            >
-              <RefreshCw className={`w-5 h-5 text-gray-600 ${loadingFolders ? 'animate-spin' : ''}`} />
-            </button>
-          </div>
-        </div>
-      </div>
 
       {/* Folder List with Details */}
       {folders.length > 0 && (
@@ -444,10 +356,10 @@ const MinioFolderSelector: React.FC<MinioFolderSelectorProps> = ({ onFolderSelec
       )}
 
       {/* No Folders Message */}
-      {selectedBucket && !loadingFolders && folders.length === 0 && (
+      {!loadingFolders && folders.length === 0 && (
         <div className="text-center py-8 text-gray-500 bg-gray-50 rounded-lg">
           <FolderOpen className="w-12 h-12 mx-auto mb-3 text-gray-400" />
-          <p>No Vera pipeline results found in this bucket</p>
+          <p>No Vera pipeline results found</p>
           <p className="text-sm mt-1">Results should contain sample1_report and sample1_lca.tsv files</p>
         </div>
       )}
@@ -456,9 +368,9 @@ const MinioFolderSelector: React.FC<MinioFolderSelectorProps> = ({ onFolderSelec
       <div className="flex justify-end">
         <button
           onClick={handleLoadResults}
-          disabled={!selectedBucket || !selectedFolder || loading}
+          disabled={!selectedFolder || loading}
           className={`flex items-center space-x-2 px-6 py-2.5 rounded-lg font-medium transition-colors ${
-            !selectedBucket || !selectedFolder || loading
+            !selectedFolder || loading
               ? 'bg-gray-300 text-gray-500 cursor-not-allowed'
               : 'bg-green-600 text-white hover:bg-green-700'
           }`}
@@ -477,11 +389,6 @@ const MinioFolderSelector: React.FC<MinioFolderSelectorProps> = ({ onFolderSelec
         </button>
       </div>
 
-      {/* Connection Info */}
-      <div className="text-xs text-gray-400 flex items-center space-x-1">
-        <Info className="w-3 h-3" />
-        <span>Connected to MinIO at port 9001</span>
-      </div>
     </div>
   );
 };
