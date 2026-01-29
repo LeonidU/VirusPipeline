@@ -10,6 +10,7 @@ from app.api.v1.endpoints.pipeline import router as pipeline_router
 from app.api.v1.endpoints.jobs import router as jobs_router
 from app.api.v1.endpoints.monitoring import router as monitoring_router
 from app.api.v1.endpoints.results import router as results_router
+from app.api.v1.endpoints.storage import router as storage_router
 
 api_router = APIRouter()
 
@@ -25,3 +26,6 @@ api_router.include_router(monitoring_router)
 
 # Results endpoints: /api/v1/results/...
 api_router.include_router(results_router)
+
+# Storage endpoints: /api/v1/storage/...
+api_router.include_router(storage_router)

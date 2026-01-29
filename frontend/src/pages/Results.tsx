@@ -1,14 +1,14 @@
 // frontend/src/pages/Results.tsx
-import React, { useState, useCallback, useMemo } from 'react';
+import React, { useState, useCallback, useMemo, useEffect } from 'react';
 import { TaxonomicTree } from '../components/monitoring/TaxonomicTree';
 import { KrakenReportTable } from '../components/monitoring/KrakenReportTable';
 import { LcaResultsTable } from '../components/monitoring/LcaResultsTable';
 import { TaxonomySunburst } from '../components/monitoring/TaxonomySunburst';
 import api from '../services/api';
-import { validators } from '../services/validation';
 import { 
-  Loader2, Download, Upload, TreeDeciduous, Table, 
-  PieChart, FileText, Filter, BarChart3, AlertCircle, Info
+  Loader2, Download, TreeDeciduous, Table, 
+  PieChart, FileText, Filter, AlertCircle, Info,
+  FolderOpen, Database, RefreshCw, Check, ChevronRight
 } from 'lucide-react';
 
 // ============================================================
@@ -60,6 +60,21 @@ export interface VeraPipelineResults {
   };
 }
 
+// MinIO Folder Types
+interface FolderInfo {
+  name: string;
+  path: string;
+  has_report: boolean;
+  has_lca: boolean;
+  size?: number;
+  last_modified?: string;
+}
+
+interface BucketInfo {
+  name: string;
+  creation_date: string;
+}
+
 // ============================================================
 // Kraken Report Parser
 // ============================================================
@@ -71,13 +86,11 @@ function parseKrakenReport(reportText: string): KrakenReportEntry[] {
   for (const line of lines) {
     if (!line.trim()) continue;
     
-    // Split by tab
     const parts = line.split('\t');
     if (parts.length < 6) continue;
 
     const [percentage, cladeCounts, taxonCounts, rank, taxId, rawName] = parts;
     
-    // Calculate depth from leading spaces in name
     const nameMatch = rawName.match(/^(\s*)(.+)$/);
     const depth = nameMatch ? Math.floor(nameMatch[1].length / 2) : 0;
     const name = nameMatch ? nameMatch[2].trim() : rawName.trim();
@@ -148,7 +161,6 @@ function buildTaxonomyTree(entries: KrakenReportEntry[]): TaxonomyNode {
       depth: entry.depth
     };
 
-    // Find parent based on depth
     while (stack.length > 1 && stack[stack.length - 1].depth >= entry.depth) {
       stack.pop();
     }
@@ -170,7 +182,6 @@ function calculateSummary(krakenReport: KrakenReportEntry[], lcaResults: LcaEntr
   const classifiedReads = root?.cladeCounts || 0;
   const unclassifiedReads = unclassified?.cladeCounts || 0;
 
-  // Find dominant domain
   const domains = krakenReport.filter(e => e.rank === 'domain');
   const dominantDomain = domains.sort((a, b) => b.percentage - a.percentage)[0]?.name || 'Unknown';
 
@@ -186,77 +197,291 @@ function calculateSummary(krakenReport: KrakenReportEntry[], lcaResults: LcaEntr
 }
 
 // ============================================================
-// File Upload Component
+// API URL Helper
 // ============================================================
 
-interface FileUploadProps {
-  label: string;
-  onFileContent: (content: string, filename: string) => void;
-  accept?: string;
-  icon?: React.ReactNode;
+// Get the API base URL - works in both dev (Vite proxy) and production (Docker)
+const getApiBaseUrl = (): string => {
+  // Check for Vite environment variable
+  if (typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_URL) {
+    return import.meta.env.VITE_API_URL;
+  }
+  // Check for React environment variable
+  if (typeof process !== 'undefined' && process.env?.REACT_APP_API_URL) {
+    return process.env.REACT_APP_API_URL;
+  }
+  // Default: use relative URL for Vite dev proxy, or same-origin for production
+  // If running on port 3000 (dev), use backend directly
+  if (typeof window !== 'undefined' && window.location.port === '3000') {
+    return 'http://localhost:8000';
+  }
+  // Production: assume API is on same host or use backend service name
+  return 'http://localhost:8000';
+};
+
+const API_BASE_URL = getApiBaseUrl();
+
+// ============================================================
+// MinIO Folder Selector Component
+// ============================================================
+
+interface MinioFolderSelectorProps {
+  onFolderSelect: (bucket: string, folder: string) => void;
+  loading: boolean;
 }
 
-const FileUpload: React.FC<FileUploadProps> = ({ label, onFileContent, accept = '*', icon }) => {
-  const [isDragging, setIsDragging] = useState(false);
-  const [filename, setFilename] = useState<string | null>(null);
+const MinioFolderSelector: React.FC<MinioFolderSelectorProps> = ({ onFolderSelect, loading }) => {
+  const [buckets, setBuckets] = useState<BucketInfo[]>([]);
+  const [selectedBucket, setSelectedBucket] = useState<string>('');
+  const [folders, setFolders] = useState<FolderInfo[]>([]);
+  const [selectedFolder, setSelectedFolder] = useState<string>('');
+  const [loadingBuckets, setLoadingBuckets] = useState(false);
+  const [loadingFolders, setLoadingFolders] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-  const handleFile = useCallback((file: File) => {
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      const content = e.target?.result as string;
-      onFileContent(content, file.name);
-      setFilename(file.name);
-    };
-    reader.readAsText(file);
-  }, [onFileContent]);
-
-  const handleDrop = useCallback((e: React.DragEvent) => {
-    e.preventDefault();
-    setIsDragging(false);
-    const file = e.dataTransfer.files[0];
-    if (file) handleFile(file);
-  }, [handleFile]);
-
-  const handleDragOver = useCallback((e: React.DragEvent) => {
-    e.preventDefault();
-    setIsDragging(true);
+  // Fetch buckets on mount
+  useEffect(() => {
+    fetchBuckets();
   }, []);
 
-  const handleDragLeave = useCallback(() => {
-    setIsDragging(false);
-  }, []);
+  // Fetch folders when bucket changes
+  useEffect(() => {
+    if (selectedBucket) {
+      fetchFolders(selectedBucket);
+    } else {
+      setFolders([]);
+    }
+  }, [selectedBucket]);
+
+  const fetchBuckets = async () => {
+    setLoadingBuckets(true);
+    setError(null);
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/v1/storage/buckets`);
+      if (!response.ok) throw new Error('Failed to fetch buckets');
+      const data = await response.json();
+      setBuckets(data.buckets || []);
+      
+      // Auto-select first bucket or common ones
+      if (data.buckets?.length > 0) {
+        const defaultBucket = data.buckets.find((b: BucketInfo) => 
+          b.name === 'pipeline-outputs' || b.name === 'vera-results' || b.name === 'pipeline-data'
+        ) || data.buckets[0];
+        setSelectedBucket(defaultBucket.name);
+      }
+    } catch (err: any) {
+      setError(err.message || 'Failed to connect to storage');
+    } finally {
+      setLoadingBuckets(false);
+    }
+  };
+
+  const fetchFolders = async (bucket: string) => {
+    setLoadingFolders(true);
+    setError(null);
+    setSelectedFolder('');
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/v1/storage/folders/${bucket}`);
+      if (!response.ok) throw new Error('Failed to fetch folders');
+      const data = await response.json();
+      setFolders(data.folders || []);
+    } catch (err: any) {
+      setError(err.message || 'Failed to list folders');
+    } finally {
+      setLoadingFolders(false);
+    }
+  };
+
+  const handleLoadResults = () => {
+    if (selectedBucket && selectedFolder) {
+      onFolderSelect(selectedBucket, selectedFolder);
+    }
+  };
+
+  const formatSize = (bytes?: number) => {
+    if (!bytes) return '-';
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  };
+
+  const formatDate = (dateStr?: string) => {
+    if (!dateStr) return '-';
+    try {
+      return new Date(dateStr).toLocaleDateString('en-US', {
+        year: 'numeric',
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit'
+      });
+    } catch {
+      return dateStr;
+    }
+  };
 
   return (
-    <div
-      onDrop={handleDrop}
-      onDragOver={handleDragOver}
-      onDragLeave={handleDragLeave}
-      className={`border-2 border-dashed rounded-lg p-4 text-center transition-colors cursor-pointer ${
-        isDragging
-          ? 'border-green-500 bg-green-50'
-          : filename
-          ? 'border-green-300 bg-green-50'
-          : 'border-gray-300 hover:border-green-400'
-      }`}
-    >
-      <input
-        type="file"
-        accept={accept}
-        onChange={(e) => e.target.files?.[0] && handleFile(e.target.files[0])}
-        className="hidden"
-        id={`file-${label}`}
-      />
-      <label htmlFor={`file-${label}`} className="cursor-pointer">
-        <div className="flex flex-col items-center space-y-2">
-          {icon || <Upload className="w-8 h-8 text-gray-400" />}
-          <span className="text-sm font-medium text-gray-700">{label}</span>
-          {filename ? (
-            <span className="text-xs text-green-600 font-medium">{filename}</span>
-          ) : (
-            <span className="text-xs text-gray-500">Drop file or click to upload</span>
-          )}
+    <div className="space-y-4">
+      {/* Header */}
+      <div className="flex items-center space-x-2 mb-4">
+        <Database className="w-5 h-5 text-green-600" />
+        <span className="text-lg font-medium text-gray-800">Select Results from MinIO Storage</span>
+      </div>
+
+      {/* Error Display */}
+      {error && (
+        <div className="p-3 bg-red-50 border border-red-200 rounded-lg flex items-center space-x-2">
+          <AlertCircle className="w-5 h-5 text-red-500 flex-shrink-0" />
+          <span className="text-red-700 text-sm">{error}</span>
+          <button 
+            onClick={fetchBuckets}
+            className="ml-auto text-red-600 hover:text-red-800 text-sm underline"
+          >
+            Retry
+          </button>
         </div>
-      </label>
+      )}
+
+      {/* Bucket Selector */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div>
+          <label className="block text-sm font-medium text-gray-700 mb-2">
+            S3 Bucket
+          </label>
+          <div className="flex space-x-2">
+            <select
+              value={selectedBucket}
+              onChange={(e) => setSelectedBucket(e.target.value)}
+              disabled={loadingBuckets}
+              className="flex-1 border border-gray-300 rounded-lg px-3 py-2 focus:outline-none focus:border-green-500 disabled:bg-gray-100"
+            >
+              <option value="">Select a bucket...</option>
+              {buckets.map((bucket) => (
+                <option key={bucket.name} value={bucket.name}>
+                  {bucket.name}
+                </option>
+              ))}
+            </select>
+            <button
+              onClick={fetchBuckets}
+              disabled={loadingBuckets}
+              className="p-2 border border-gray-300 rounded-lg hover:bg-gray-50 transition-colors disabled:opacity-50"
+              title="Refresh buckets"
+            >
+              <RefreshCw className={`w-5 h-5 text-gray-600 ${loadingBuckets ? 'animate-spin' : ''}`} />
+            </button>
+          </div>
+        </div>
+
+        <div>
+          <label className="block text-sm font-medium text-gray-700 mb-2">
+            Results Folder
+          </label>
+          <div className="flex space-x-2">
+            <select
+              value={selectedFolder}
+              onChange={(e) => setSelectedFolder(e.target.value)}
+              disabled={!selectedBucket || loadingFolders}
+              className="flex-1 border border-gray-300 rounded-lg px-3 py-2 focus:outline-none focus:border-green-500 disabled:bg-gray-100"
+            >
+              <option value="">Select a folder...</option>
+              {folders.map((folder) => (
+                <option key={folder.name} value={folder.name}>
+                  {folder.name} {folder.has_report && folder.has_lca ? '✓' : folder.has_report ? '(report only)' : '(lca only)'}
+                </option>
+              ))}
+            </select>
+            <button
+              onClick={() => selectedBucket && fetchFolders(selectedBucket)}
+              disabled={!selectedBucket || loadingFolders}
+              className="p-2 border border-gray-300 rounded-lg hover:bg-gray-50 transition-colors disabled:opacity-50"
+              title="Refresh folders"
+            >
+              <RefreshCw className={`w-5 h-5 text-gray-600 ${loadingFolders ? 'animate-spin' : ''}`} />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Folder List with Details */}
+      {folders.length > 0 && (
+        <div className="border border-gray-200 rounded-lg overflow-hidden">
+          <div className="bg-gray-50 px-4 py-2 border-b border-gray-200">
+            <span className="text-sm font-medium text-gray-700">
+              Available Result Folders ({folders.length})
+            </span>
+          </div>
+          <div className="max-h-64 overflow-y-auto">
+            {folders.map((folder) => (
+              <div
+                key={folder.name}
+                onClick={() => setSelectedFolder(folder.name)}
+                className={`flex items-center justify-between px-4 py-3 cursor-pointer border-b border-gray-100 last:border-b-0 transition-colors ${
+                  selectedFolder === folder.name
+                    ? 'bg-green-50 border-l-4 border-l-green-500'
+                    : 'hover:bg-gray-50'
+                }`}
+              >
+                <div className="flex items-center space-x-3">
+                  <FolderOpen className={`w-5 h-5 ${selectedFolder === folder.name ? 'text-green-600' : 'text-gray-400'}`} />
+                  <div>
+                    <div className="font-medium text-gray-800">{folder.name}</div>
+                    <div className="text-xs text-gray-500">
+                      {folder.has_report && <span className="text-green-600 mr-2">✓ Report</span>}
+                      {folder.has_lca && <span className="text-blue-600">✓ LCA</span>}
+                      {!folder.has_report && !folder.has_lca && <span className="text-gray-400">No results</span>}
+                    </div>
+                  </div>
+                </div>
+                <div className="text-right text-sm">
+                  <div className="text-gray-600">{formatSize(folder.size)}</div>
+                  <div className="text-xs text-gray-400">{formatDate(folder.last_modified)}</div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* No Folders Message */}
+      {selectedBucket && !loadingFolders && folders.length === 0 && (
+        <div className="text-center py-8 text-gray-500 bg-gray-50 rounded-lg">
+          <FolderOpen className="w-12 h-12 mx-auto mb-3 text-gray-400" />
+          <p>No Vera pipeline results found in this bucket</p>
+          <p className="text-sm mt-1">Results should contain sample1_report and sample1_lca.tsv files</p>
+        </div>
+      )}
+
+      {/* Load Button */}
+      <div className="flex justify-end">
+        <button
+          onClick={handleLoadResults}
+          disabled={!selectedBucket || !selectedFolder || loading}
+          className={`flex items-center space-x-2 px-6 py-2.5 rounded-lg font-medium transition-colors ${
+            !selectedBucket || !selectedFolder || loading
+              ? 'bg-gray-300 text-gray-500 cursor-not-allowed'
+              : 'bg-green-600 text-white hover:bg-green-700'
+          }`}
+        >
+          {loading ? (
+            <>
+              <Loader2 className="w-5 h-5 animate-spin" />
+              <span>Loading Results...</span>
+            </>
+          ) : (
+            <>
+              <ChevronRight className="w-5 h-5" />
+              <span>Load Results</span>
+            </>
+          )}
+        </button>
+      </div>
+
+      {/* Connection Info */}
+      <div className="text-xs text-gray-400 flex items-center space-x-1">
+        <Info className="w-3 h-3" />
+        <span>Connected to MinIO at port 9001</span>
+      </div>
     </div>
   );
 };
@@ -401,66 +626,55 @@ const Results: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [selectedRank, setSelectedRank] = useState('all');
   const [minPercentage, setMinPercentage] = useState(0);
-  const [reportFilename, setReportFilename] = useState<string | null>(null);
-  const [lcaFilename, setLcaFilename] = useState<string | null>(null);
+  const [currentFolder, setCurrentFolder] = useState<{ bucket: string; folder: string } | null>(null);
 
-  // Handle Kraken report upload
-  const handleReportUpload = useCallback((content: string, filename: string) => {
+  // Handle folder selection from MinIO
+  const handleFolderSelect = useCallback(async (bucket: string, folder: string) => {
+    setLoading(true);
+    setError(null);
+    
     try {
-      const krakenReport = parseKrakenReport(content);
-      setReportFilename(filename);
+      const response = await fetch(`${API_BASE_URL}/api/v1/storage/vera-results/${bucket}/${folder}`);
       
-      setResults(prev => {
-        const lcaResults = prev?.lcaResults || [];
-        const taxonomyTree = buildTaxonomyTree(krakenReport);
-        const summary = calculateSummary(krakenReport, lcaResults);
-        
-        return {
-          krakenReport,
-          lcaResults,
-          taxonomyTree,
-          summary
-        };
-      });
-      setError(null);
-    } catch (e) {
-      setError('Failed to parse Kraken report file');
-    }
-  }, []);
-
-  // Handle LCA results upload
-  const handleLcaUpload = useCallback((content: string, filename: string) => {
-    try {
-      const lcaResults = parseLcaResults(content);
-      setLcaFilename(filename);
+      if (!response.ok) {
+        const errorData = await response.json();
+        throw new Error(errorData.detail || 'Failed to fetch results');
+      }
       
-      setResults(prev => {
-        if (!prev) {
-          return {
-            krakenReport: [],
-            lcaResults,
-            taxonomyTree: { id: 'root', name: 'root', taxId: 0, rank: 'root', percentage: 0, cladeCounts: 0, taxonCounts: 0, children: [], depth: -1 },
-            summary: {
-              totalReads: 0,
-              classifiedReads: 0,
-              unclassifiedReads: 0,
-              classifiedPercentage: 0,
-              uniqueTaxa: 0,
-              dominantDomain: 'Unknown',
-              virusesDetected: 0
-            }
-          };
-        }
-        
-        return {
-          ...prev,
-          lcaResults,
-          summary: calculateSummary(prev.krakenReport, lcaResults)
-        };
+      const data = await response.json();
+      
+      let krakenReport: KrakenReportEntry[] = [];
+      let lcaResults: LcaEntry[] = [];
+      
+      if (data.report_content) {
+        krakenReport = parseKrakenReport(data.report_content);
+      }
+      
+      if (data.lca_content) {
+        lcaResults = parseLcaResults(data.lca_content);
+      }
+      
+      if (krakenReport.length === 0 && lcaResults.length === 0) {
+        throw new Error('No valid data found in the selected folder');
+      }
+      
+      const taxonomyTree = buildTaxonomyTree(krakenReport);
+      const summary = calculateSummary(krakenReport, lcaResults);
+      
+      setResults({
+        krakenReport,
+        lcaResults,
+        taxonomyTree,
+        summary
       });
-      setError(null);
-    } catch (e) {
-      setError('Failed to parse LCA results file');
+      
+      setCurrentFolder({ bucket, folder });
+      
+    } catch (err: any) {
+      setError(err.message || 'Failed to load results');
+      setResults(null);
+    } finally {
+      setLoading(false);
     }
   }, []);
 
@@ -478,7 +692,6 @@ const Results: React.FC = () => {
   const filteredTree = useMemo(() => {
     if (!results) return null;
     
-    // For tree view, we need to maintain hierarchy but can filter by percentage
     const filterNode = (node: TaxonomyNode): TaxonomyNode | null => {
       if (node.percentage < minPercentage && node.id !== 'root') return null;
       
@@ -500,10 +713,10 @@ const Results: React.FC = () => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'vera_results.json';
+    a.download = `vera_results_${currentFolder?.folder || 'export'}.json`;
     a.click();
     URL.revokeObjectURL(url);
-  }, [results]);
+  }, [results, currentFolder]);
 
   const handleExportCSV = useCallback(() => {
     if (!results) return;
@@ -518,10 +731,17 @@ const Results: React.FC = () => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'vera_taxonomy_report.csv';
+    a.download = `vera_taxonomy_report_${currentFolder?.folder || 'export'}.csv`;
     a.click();
     URL.revokeObjectURL(url);
-  }, [results]);
+  }, [results, currentFolder]);
+
+  // Clear results
+  const handleClearResults = useCallback(() => {
+    setResults(null);
+    setCurrentFolder(null);
+    setError(null);
+  }, []);
 
   // Tab configuration
   const tabs: { id: TabType; label: string; icon: React.ReactNode }[] = [
@@ -561,29 +781,13 @@ const Results: React.FC = () => {
             )}
           </div>
 
-          {/* File Upload Section */}
+          {/* MinIO Folder Selector - Show when no results */}
           {!results && (
-            <div className="mb-8">
-              <div className="flex items-center space-x-2 mb-4">
-                <Info className="w-5 h-5 text-blue-500" />
-                <span className="text-sm text-gray-600">
-                  Upload Vera pipeline output files to visualize taxonomic classification results
-                </span>
-              </div>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <FileUpload
-                  label="Kraken Report File"
-                  onFileContent={handleReportUpload}
-                  accept=".txt,.report,.tsv"
-                  icon={<BarChart3 className="w-8 h-8 text-green-500" />}
-                />
-                <FileUpload
-                  label="LCA Results File (Optional)"
-                  onFileContent={handleLcaUpload}
-                  accept=".tsv,.txt"
-                  icon={<FileText className="w-8 h-8 text-blue-500" />}
-                />
-              </div>
+            <div className="mb-8 p-6 bg-gray-50 rounded-lg border border-gray-200">
+              <MinioFolderSelector 
+                onFolderSelect={handleFolderSelect}
+                loading={loading}
+              />
             </div>
           )}
 
@@ -601,31 +805,24 @@ const Results: React.FC = () => {
               {/* Summary Statistics */}
               <SummaryStats summary={results.summary} />
 
-              {/* Loaded Files Info */}
-              <div className="mb-4 flex items-center space-x-4 text-sm text-gray-600">
-                {reportFilename && (
-                  <span className="flex items-center">
-                    <FileText className="w-4 h-4 mr-1 text-green-500" />
-                    Report: <span className="font-medium ml-1">{reportFilename}</span>
-                  </span>
-                )}
-                {lcaFilename && (
-                  <span className="flex items-center">
-                    <FileText className="w-4 h-4 mr-1 text-blue-500" />
-                    LCA: <span className="font-medium ml-1">{lcaFilename}</span>
-                  </span>
-                )}
-                <button
-                  onClick={() => {
-                    setResults(null);
-                    setReportFilename(null);
-                    setLcaFilename(null);
-                  }}
-                  className="text-red-500 hover:text-red-700 underline"
-                >
-                  Clear & Upload New
-                </button>
-              </div>
+              {/* Current Folder Info */}
+              {currentFolder && (
+                <div className="mb-4 flex items-center justify-between text-sm">
+                  <div className="flex items-center space-x-2 text-gray-600">
+                    <FolderOpen className="w-4 h-4 text-green-500" />
+                    <span>
+                      Loaded from: <span className="font-medium">{currentFolder.bucket}/{currentFolder.folder}</span>
+                    </span>
+                    <Check className="w-4 h-4 text-green-500" />
+                  </div>
+                  <button
+                    onClick={handleClearResults}
+                    className="text-red-500 hover:text-red-700 underline"
+                  >
+                    Select Different Folder
+                  </button>
+                </div>
+              )}
 
               {/* Filter Controls */}
               <RankFilter
@@ -677,7 +874,7 @@ const Results: React.FC = () => {
           {loading && (
             <div className="flex items-center justify-center py-12">
               <Loader2 className="w-8 h-8 animate-spin text-green-600" />
-              <span className="ml-3 text-gray-600">Loading results...</span>
+              <span className="ml-3 text-gray-600">Loading results from MinIO...</span>
             </div>
           )}
         </div>
