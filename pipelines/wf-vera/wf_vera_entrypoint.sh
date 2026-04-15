@@ -177,11 +177,16 @@ set +u
 source /root/.sdkman/bin/sdkman-init.sh
 set -u
 
+# All tools (kraken2, mmseqs2, fastp, spades, etc.) are already installed
+# in this Docker container, so we use the "local" profile from nextflow.config.
+# That profile disables Singularity/Docker/Conda and sets resource limits
+# appropriate for running directly inside the container.
+
 cd "${NF_DIR}"
 set +e
 nextflow run main.nf \
     -params-file "${PARAMS_FILE}" \
-    -profile singularity \
+    -profile local \
     -work-dir "${WORK_DIR}/nf_work" \
     --max_cpus "${THREADS}" \
     --max_memory "8.GB" \
@@ -190,13 +195,13 @@ NF_EXIT=$?
 set -e
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 6. Collect & parse results → /output/
+# 6. Collect & parse results
 # ─────────────────────────────────────────────────────────────────────────────
 log "Nextflow exited with code ${NF_EXIT}"
 
-# Copy the raw Nextflow output tree
+# Copy the raw Nextflow output tree (may not exist if NF failed early)
 if [[ -d "${NF_OUTDIR}" ]]; then
-    cp -r "${NF_OUTDIR}" "${RESULTS_DIR}/nf_results"
+    cp -r "${NF_OUTDIR}" "${RESULTS_DIR}/nf_results" || true
 fi
 
 # Copy Nextflow log

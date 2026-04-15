@@ -41,12 +41,16 @@ RUN curl -fsSL -o /tmp/apptainer.deb \
 RUN singularity --version && apptainer --version
 
 RUN curl -s https://get.sdkman.io | bash
-RUN bash -c "source /root/.sdkman/bin/sdkman-init.sh && sdk install java 17.0.8-tem && curl -s https://get.nextflow.io | bash && mv nextflow /usr/bin/"
+#RUN bash -c "source /root/.sdkman/bin/sdkman-init.sh && sdk install java 17.0.8-tem && curl -s https://get.nextflow.io | bash && mv nextflow /usr/bin/"
+RUN sed -i 's/sdkman_healthcheck_enable=true/sdkman_healthcheck_enable=false/' /root/.sdkman/etc/config && \
+    bash -c "source /root/.sdkman/bin/sdkman-init.sh && \
+    sdk install java 17.0.8-tem && \
+    curl -s https://get.nextflow.io | bash && \
+    mv nextflow /usr/bin/"
 
 RUN git clone https://github.com/OpenGene/fastp.git && cd fastp && git checkout v0.23.4 && make && cp fastp /usr/bin/fastp
 RUN wget https://github.com/shenwei356/seqkit/releases/latest/download/seqkit_linux_amd64.tar.gz && tar -xzf seqkit_linux_amd64.tar.gz && mv seqkit /usr/local/bin/
-RUN git clone https://github.com/DerrickWood/kraken2.git
-RUN cd /kraken2 && mkdir build && cd build && cmake .. && make && ln -s /kraken2/scripts/kraken2-build /usr/bin/kraken2-build && ln -s /kraken2/scripts/kraken2 /usr/bin/kraken2
+RUN wget https://github.com/DerrickWood/kraken2/archive/refs/tags/v2.17.1.tar.gz && gzip -d v2.17.1.tar.gz && tar -xf v2.17.1.tar && cd kraken2-2.17.1/ && ./install_kraken2.sh /usr/bin/
 RUN wget --no-check-certificate https://github.com/soedinglab/MMseqs2/releases/download/18-8cc5c/mmseqs-linux-gpu.tar.gz && tar xvfz mmseqs-linux-gpu.tar.gz && cp $(pwd)/mmseqs/bin/mmseqs /usr/bin
 RUN python3 -m pip install pandas numpy pyyaml multiqc
 WORKDIR /root/
@@ -58,7 +62,6 @@ COPY main.nf wf-vera/modules/local/mmseqs/easytaxonomy/
 COPY create_toy_demo.sh /root/
 COPY prepare_real_reads.sh /root/
 RUN ln -s /usr/bin/python3 /usr/bin/python
-RUN bash /kraken2/install_kraken2.sh /usr/bin/
 
 # ── VirusPipeline integration ────────────────────────────────────────────────
 # Entrypoint script: receives FASTQ from /input/, runs Nextflow, writes to /output/
