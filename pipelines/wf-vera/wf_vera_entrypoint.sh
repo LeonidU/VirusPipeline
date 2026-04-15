@@ -171,8 +171,11 @@ YAML
 # ─────────────────────────────────────────────────────────────────────────────
 log "Launching Nextflow pipeline …"
 
-# sdkman sets up JAVA_HOME
+# sdkman sets up JAVA_HOME — its init script uses unbound vars,
+# so temporarily disable the 'u' (nounset) flag
+set +u
 source /root/.sdkman/bin/sdkman-init.sh
+set -u
 
 cd "${NF_DIR}"
 set +e
