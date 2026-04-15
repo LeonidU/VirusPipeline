@@ -3,11 +3,21 @@
  * Validation utilities for the pipeline system.
  */
 
-// Allowed extensions for sequence files
-const SEQUENCE_EXTENSIONS = ['fa', 'fasta', 'fq', 'fastq', 'fna', 'ffn', 'faa', 'frn', 'gz'];
+// Allowed extensions for sequence files (including compressed)
+const SEQUENCE_EXTENSIONS = [
+  'fa', 'fasta', 'fq', 'fastq', 'fna', 'ffn', 'faa', 'frn',
+  'gz', 'gzip', 'tgz', 'zip',
+];
 
-// Max file size (100MB)
-const MAX_FILE_SIZE = 100 * 1024 * 1024;
+// Double extensions that are valid compressed sequence files
+const VALID_DOUBLE_EXTENSIONS = [
+  'fastq.gz', 'fasta.gz', 'fq.gz', 'fa.gz',
+  'fna.gz', 'ffn.gz', 'faa.gz', 'frn.gz',
+  'tar.gz',
+];
+
+// Max file size (500MB — compressed FASTQ files can be large)
+const MAX_FILE_SIZE = 500 * 1024 * 1024;
 
 /**
  * Validate a task/job ID format
@@ -18,7 +28,6 @@ export function validateTaskId(taskId: string): boolean {
     return false;
   }
   
-  // Allow JOB-XXX or TASK-XXX formats
   const pattern = /^(JOB|TASK)-[A-Z0-9]{8,12}$/i;
   return pattern.test(taskId.trim());
 }
@@ -31,14 +40,25 @@ export function isValidTaskId(taskId: string): boolean {
 }
 
 /**
- * Validate file extension for upload
+ * Validate file extension for upload.
+ * Handles double extensions like .fastq.gz and .tar.gz
  */
 export function validateFileExtension(filename: string, allowedExtensions: string[]): boolean {
   if (!filename || typeof filename !== 'string') {
     return false;
   }
-  
-  const extension = filename.split('.').pop()?.toLowerCase();
+
+  const lower = filename.toLowerCase();
+
+  // Check double extensions first (e.g. .fastq.gz, .tar.gz)
+  for (const dext of VALID_DOUBLE_EXTENSIONS) {
+    if (lower.endsWith('.' + dext)) {
+      return true;
+    }
+  }
+
+  // Fall back to single extension
+  const extension = lower.split('.').pop();
   return extension ? allowedExtensions.includes(extension) : false;
 }
 
@@ -57,15 +77,11 @@ export function isValidFileSize(fileSize: number, maxSizeBytes: number = MAX_FIL
 }
 
 /**
- * Validate FASTA/FASTQ file by filename
+ * Validate FASTA/FASTQ file by filename (including compressed variants)
  */
 export function validateSequenceFile(filenameOrFile: string | File): boolean {
-  // Handle File object
-  if (filenameOrFile instanceof File) {
-    return validateFileExtension(filenameOrFile.name, SEQUENCE_EXTENSIONS);
-  }
-  // Handle string filename
-  return validateFileExtension(filenameOrFile, SEQUENCE_EXTENSIONS);
+  const filename = filenameOrFile instanceof File ? filenameOrFile.name : filenameOrFile;
+  return validateFileExtension(filename, SEQUENCE_EXTENSIONS);
 }
 
 /**
@@ -86,7 +102,7 @@ export function validateSequenceFileObject(file: File): { valid: boolean; error?
   if (!isValidSequenceFile(file.name)) {
     return { 
       valid: false, 
-      error: `Invalid file type. Allowed: ${SEQUENCE_EXTENSIONS.join(', ')}` 
+      error: `Invalid file type. Supported: FASTA, FASTQ (plain or gzip-compressed), .tar.gz, .zip`
     };
   }
   
@@ -179,6 +195,7 @@ export const validators = {
   
   // Constants
   SEQUENCE_EXTENSIONS,
+  VALID_DOUBLE_EXTENSIONS,
   MAX_FILE_SIZE,
 };
 
