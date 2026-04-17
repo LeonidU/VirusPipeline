@@ -20,7 +20,7 @@ class Settings(BaseSettings):
     
     # Database
     POSTGRES_USER: str = "pipeline_user"
-    POSTGRES_PASSWORD: str = "pipeline_password"
+    POSTGRES_PASSWORD: str = "f5wjZ6hNLUWmeDVE"
     POSTGRES_HOST: str = "postgres"
     POSTGRES_PORT: int = 5432
     POSTGRES_DB: str = "pipeline_db"
@@ -33,7 +33,7 @@ class Settings(BaseSettings):
             return v
         # Build from individual components
         user = os.getenv("POSTGRES_USER", "pipeline_user")
-        password = os.getenv("POSTGRES_PASSWORD", "pipeline_password")
+        password = os.getenv("POSTGRES_PASSWORD", "f5wjZ6hNLUWmeDVE")
         host = os.getenv("POSTGRES_HOST", "postgres")
         port = os.getenv("POSTGRES_PORT", "5432")
         db = os.getenv("POSTGRES_DB", "pipeline_db")
@@ -85,8 +85,8 @@ class Settings(BaseSettings):
     
     # MinIO
     MINIO_ENDPOINT: str = "minio:9000"
-    MINIO_ACCESS_KEY: str = "minioadmin"
-    MINIO_SECRET_KEY: str = "minioadmin"
+    MINIO_ACCESS_KEY: str = "sexy_minioadmin"
+    MINIO_SECRET_KEY: str = "y4YWJXuXW84Wx"
     MINIO_BUCKET: str = "pipeline-data"
     MINIO_SECURE: bool = False
     MINIO_INPUT_BUCKET: str = "pipeline-inputs"
@@ -108,7 +108,7 @@ class Settings(BaseSettings):
     MAX_CONCURRENT_JOBS_PER_PIPELINE: int = 5
     
     # Security
-    SECRET_KEY: str = "your-secret-key-change-in-production"
+    SECRET_KEY: str = "Is7F870LqDPin23KUTysGEi13GzGGGrjc1vqIKUxXOMfNMYeeK82tinuc0mUaNZFQ000ItNXB8oabHJ0s786OA=="
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
     

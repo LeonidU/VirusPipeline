@@ -1,0 +1,75 @@
+# docker-compose.wf-vera.yml
+# ──────────────────────────────────────────────────────────────────────────────
+# Compose override to integrate wf-vera with VirusPipeline.
+#
+# Usage:
+#   docker-compose -f docker-compose.yml -f docker-compose.wf-vera.yml up -d
+#
+# Or set COMPOSE_FILE in .env:
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.wf-vera.yml
+# ──────────────────────────────────────────────────────────────────────────────
+version: '3.8'
+
+services:
+  # ── Build the wf-vera image so the worker can launch it ────────────────────
+  # This service only builds the image; it does NOT run as a long-lived
+  # container.  The Celery worker launches wf-vera containers on-demand
+  # via `docker run`.
+  wf-vera-build:
+    build:
+      context: ./pipelines/wf-vera
+      dockerfile: Dockerfile
+    image: wf-vera:latest
+    container_name: wf-vera-build
+    entrypoint: ["echo", "wf-vera image built successfully"]
+    networks:
+      - pipeline_network
+
+  # ── Worker overrides ───────────────────────────────────────────────────────
+  # The worker needs:
+  #   1. Docker socket to spawn wf-vera containers
+  #   2. Shared volume for input/output exchange
+  #   3. Environment vars for the new pipeline type
+  workers:
+    environment:
+      # Existing vars are inherited from the base docker-compose.yml
+      # Add wf-vera specific config:
+      WF_VERA_IMAGE: "wf-vera:latest"
+      WF_VERA_DEFAULT_THREADS: "4"
+      WF_VERA_DEFAULT_MEMORY: "16g"
+      WF_VERA_DEFAULT_CPUS: "4"
+      DOCKER_NETWORK: "pipeline_network"
+    volumes:
+      # The worker already mounts docker.sock; ensure the shared data
+      # directory is accessible to both worker and wf-vera containers.
+      - pipeline_data:/tmp/pipeline-data
+    depends_on:
+      - wf-vera-build
+
+  # ── Optional: Pre-build databases once ─────────────────────────────────────
+  # Run this one-shot service to build toy databases ahead of time,
+  # so individual jobs don't have to rebuild them each time.
+  #
+  #   docker-compose -f docker-compose.yml -f docker-compose.wf-vera.yml \
+  #       run --rm wf-vera-init-dbs
+  wf-vera-init-dbs:
+    image: wf-vera:latest
+    container_name: wf-vera-init-dbs
+    entrypoint: ["bash", "/root/create_toy_demo.sh", "/dbs/vera_demo"]
+    volumes:
+      - wf_vera_dbs:/dbs
+    networks:
+      - pipeline_network
+    profiles:
+      - init  # only runs when explicitly requested
+
+volumes:
+  pipeline_data:
+    driver: local
+  wf_vera_dbs:
+    driver: local
+
+networks:
+  pipeline_network:
+    driver: bridge
+    name: pipeline_network   # ← forces exact name, no prefix

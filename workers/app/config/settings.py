@@ -14,7 +14,7 @@ class Settings:
     database_url: str = field(
         default_factory=lambda: os.getenv(
             "DATABASE_URL", 
-            "postgresql://pipeline_user:password@postgres:5432/pipeline_db"
+            "postgresql://pipeline_user:f5wjZ6hNLUWmeDVE@postgres:5432/pipeline_db"
         )
     )
     
@@ -28,10 +28,10 @@ class Settings:
         default_factory=lambda: os.getenv("MINIO_ENDPOINT", "minio:9000")
     )
     minio_access_key: str = field(
-        default_factory=lambda: os.getenv("MINIO_ACCESS_KEY", "minioadmin")
+        default_factory=lambda: os.getenv("MINIO_ACCESS_KEY", "")
     )
     minio_secret_key: str = field(
-        default_factory=lambda: os.getenv("MINIO_SECRET_KEY", "minioadmin")
+        default_factory=lambda: os.getenv("MINIO_SECRET_KEY", "")
     )
     minio_bucket: str = field(
         default_factory=lambda: os.getenv("MINIO_BUCKET", "pipeline-data")

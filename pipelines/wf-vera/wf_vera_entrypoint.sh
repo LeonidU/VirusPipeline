@@ -1,0 +1,230 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# =============================================================================
+# wf_vera_entrypoint.sh
+# Entrypoint for wf-vera Docker container, called by VirusPipeline worker.
+#
+# Contract:
+#   The executor passes paths via environment variables:
+#     INPUT_DIR       – directory with paired FASTQ(.gz) files
+#     OUTPUT_DIR      – directory for results
+#     DBS_DIR         – pre-built databases directory (optional)
+#     PARAMETERS_FILE – JSON file with pipeline params (optional)
+#
+#   Other environment variables (set by VirusPipeline):
+#     JOB_ID          – unique job identifier
+#     THREADS         – CPU threads to use (default: 4)
+#     SKIP_DB_BUILD   – if "true", expect databases already in DBS_DIR
+#
+#   Falls back to /input/, /output/, /dbs/ if env vars are not set.
+#
+#   Exit:
+#     0  + $OUTPUT_DIR/results.json             → success
+#     >0 + $OUTPUT_DIR/error.json (best effort) → failure
+# =============================================================================
+
+JOB_ID="${JOB_ID:-unknown}"
+THREADS="${THREADS:-4}"
+SKIP_DB_BUILD="${SKIP_DB_BUILD:-false}"
+WORK_DIR="/root/work_${JOB_ID}"
+NF_DIR="/root/wf-vera"
+
+# Paths can be passed via env vars (for --volumes-from mode)
+# or default to the standard mount points (for -v bind-mount mode)
+INPUT_DIR="${INPUT_DIR:-/input}"
+RESULTS_DIR="${OUTPUT_DIR:-/output}"
+DBS_DIR_PATH="${DBS_DIR:-/dbs}"
+
+log() { echo "[wf-vera][$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
+
+write_error() {
+    local msg="$1"
+    cat > "${RESULTS_DIR}/error.json" <<EJSON
+{"success": false, "job_id": "${JOB_ID}", "error": "${msg}"}
+EJSON
+}
+
+trap 'write_error "entrypoint crashed (line $LINENO)"' ERR
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 0. Parse PARAMETERS JSON (if provided via file or env var)
+# ─────────────────────────────────────────────────────────────────────────────
+PARAMETERS_FILE="${PARAMETERS_FILE:-/root/parameters.json}"
+if [[ -f "${PARAMETERS_FILE}" ]]; then
+    PARAMS_JSON=$(cat "${PARAMETERS_FILE}")
+    log "Read parameters from ${PARAMETERS_FILE}"
+elif [[ -n "${PARAMETERS:-}" ]]; then
+    PARAMS_JSON="${PARAMETERS}"
+    log "Read parameters from PARAMETERS env var"
+else
+    PARAMS_JSON="{}"
+    log "No parameters provided, using defaults"
+fi
+SPADES_MODE=$(echo "${PARAMS_JSON}" | python3 -c "import sys,json; p=json.load(sys.stdin); print(p.get('spades_mode','rnaviral'))" 2>/dev/null || echo "rnaviral")
+CONTIG_LEN_FILTER=$(echo "${PARAMS_JSON}" | python3 -c "import sys,json; p=json.load(sys.stdin); print(p.get('contig_len_filter',200))" 2>/dev/null || echo "200")
+DO_KRAKEN2=$(echo "${PARAMS_JSON}" | python3 -c "import sys,json; p=json.load(sys.stdin); print(str(p.get('do_kraken2',True)).lower())" 2>/dev/null || echo "true")
+
+mkdir -p "${WORK_DIR}" "${RESULTS_DIR}"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 1. Discover input FASTQ files
+# ─────────────────────────────────────────────────────────────────────────────
+log "Scanning ${INPUT_DIR} for FASTQ files …"
+shopt -s nullglob
+FASTQ_R1=("${INPUT_DIR}"/*_R1*.fastq* "${INPUT_DIR}"/*_1.fastq* "${INPUT_DIR}"/*_R1*.fq*)
+shopt -u nullglob
+
+if [[ ${#FASTQ_R1[@]} -eq 0 ]]; then
+    log "ERROR: No R1 FASTQ files found in ${INPUT_DIR}"
+    log "Directory contents: $(ls -la "${INPUT_DIR}" 2>&1 || echo 'cannot list')"
+    write_error "No R1 FASTQ files found in ${INPUT_DIR}"
+    exit 1
+fi
+
+log "Found ${#FASTQ_R1[@]} R1 file(s)"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 2. Database setup
+# ─────────────────────────────────────────────────────────────────────────────
+if [[ "${SKIP_DB_BUILD}" == "true" ]] && [[ -d "${DBS_DIR_PATH}/kraken2_db" ]] && [[ -d "${DBS_DIR_PATH}/mmseqs_protein_db" ]] && [[ -d "${DBS_DIR_PATH}/mmseqs_nucleotide_db" ]]; then
+    log "Using pre-built databases from ${DBS_DIR_PATH}"
+    KRAKEN2_DB="${DBS_DIR_PATH}/kraken2_db"
+    MMSEQS_PROT_DB="${DBS_DIR_PATH}/mmseqs_protein_db"
+    MMSEQS_NUC_DB="${DBS_DIR_PATH}/mmseqs_nucleotide_db"
+else
+    log "Building toy databases via create_toy_demo.sh …"
+    DEMO_DIR="${WORK_DIR}/vera_demo"
+    export THREADS
+    bash /root/create_toy_demo.sh "${DEMO_DIR}"
+    KRAKEN2_DB="${DEMO_DIR}/databases/kraken2_toydb"
+    MMSEQS_PROT_DB="${DEMO_DIR}/databases/mmseqs_protein_toydb"
+    MMSEQS_NUC_DB="${DEMO_DIR}/databases/mmseqs_nucleotide_toydb"
+fi
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 3. Build samplesheet from input files
+# ─────────────────────────────────────────────────────────────────────────────
+SAMPLESHEET="${WORK_DIR}/samplesheet.csv"
+log "Generating samplesheet → ${SAMPLESHEET}"
+echo "sample,run,short_reads_1,short_reads_2" > "${SAMPLESHEET}"
+
+for r1 in "${FASTQ_R1[@]}"; do
+    # Derive R2 path: _R1 → _R2,  _1. → _2.
+    r2="${r1/_R1/_R2}"
+    r2="${r2/_1.fastq/_2.fastq}"
+    r2="${r2/_1.fq/_2.fq}"
+
+    if [[ ! -f "${r2}" ]]; then
+        log "WARNING: no R2 mate found for $(basename "${r1}"), skipping"
+        continue
+    fi
+
+    # Sample name from filename (strip path + _R1* suffix)
+    sname=$(basename "${r1}")
+    sname="${sname%%_R1*}"
+    sname="${sname%%_1.*}"
+
+    echo "${sname},run1,${r1},${r2}" >> "${SAMPLESHEET}"
+    log "  sample=${sname}  R1=$(basename "${r1}")  R2=$(basename "${r2}")"
+done
+
+SAMPLE_COUNT=$(tail -n +2 "${SAMPLESHEET}" | wc -l)
+if [[ "${SAMPLE_COUNT}" -eq 0 ]]; then
+    log "ERROR: No valid paired-end samples found"
+    write_error "No valid paired-end samples found in ${INPUT_DIR}"
+    exit 1
+fi
+log "Samplesheet contains ${SAMPLE_COUNT} sample(s)"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 4. Write Nextflow params file
+# ─────────────────────────────────────────────────────────────────────────────
+NF_OUTDIR="${WORK_DIR}/nf_results"
+PARAMS_FILE="${WORK_DIR}/params.yml"
+
+cat > "${PARAMS_FILE}" <<YAML
+input: "${SAMPLESHEET}"
+outdir: "${NF_OUTDIR}"
+
+do_kraken2: ${DO_KRAKEN2}
+kraken2_db: "${KRAKEN2_DB}"
+
+mmseqs_easy_taxonomy_protein_db: "${MMSEQS_PROT_DB}"
+mmseqs_easy_taxonomy_refseq_viral_db: "${MMSEQS_NUC_DB}"
+
+host_index: ""
+host_fasta: ""
+contam_fasta: ""
+
+spades_mode: "${SPADES_MODE}"
+contig_len_filter: ${CONTIG_LEN_FILTER}
+min_orf_len: 30
+
+save_mmseqs_results: true
+save_mmseqs_protein_results: true
+safe_sent_for_extension: true
+YAML
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 5. Source Java / Nextflow environment & run pipeline
+# ─────────────────────────────────────────────────────────────────────────────
+log "Launching Nextflow pipeline …"
+
+# sdkman sets up JAVA_HOME — its init script uses unbound vars,
+# so temporarily disable the 'u' (nounset) flag
+set +u
+source /root/.sdkman/bin/sdkman-init.sh
+set -u
+
+# All tools (kraken2, mmseqs2, fastp, spades, etc.) are already installed
+# in this Docker container, so we use the "local" profile from nextflow.config.
+# That profile disables Singularity/Docker/Conda and sets resource limits
+# appropriate for running directly inside the container.
+
+cd "${NF_DIR}"
+set +e
+nextflow run main.nf \
+    -params-file "${PARAMS_FILE}" \
+    -profile local \
+    -work-dir "${WORK_DIR}/nf_work" \
+    --max_cpus "${THREADS}" \
+    --max_memory "8.GB" \
+    2>&1 | tee "${WORK_DIR}/nextflow.log"
+NF_EXIT=$?
+set -e
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 6. Collect & parse results
+# ─────────────────────────────────────────────────────────────────────────────
+log "Nextflow exited with code ${NF_EXIT}"
+
+# Copy the raw Nextflow output tree (may not exist if NF failed early)
+if [[ -d "${NF_OUTDIR}" ]]; then
+    cp -r "${NF_OUTDIR}" "${RESULTS_DIR}/nf_results" || true
+fi
+
+# Copy Nextflow log
+cp "${WORK_DIR}/nextflow.log" "${RESULTS_DIR}/nextflow.log" 2>/dev/null || true
+
+# Run the Python result parser to produce structured JSON
+python3 /root/parse_vera_results.py \
+    --nf-outdir "${NF_OUTDIR}" \
+    --job-id "${JOB_ID}" \
+    --nf-exit-code "${NF_EXIT}" \
+    --output "${RESULTS_DIR}/results.json"
+
+log "Results written to ${RESULTS_DIR}/results.json"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 7. Cleanup working directory (keep results small)
+# ─────────────────────────────────────────────────────────────────────────────
+rm -rf "${WORK_DIR}/nf_work" 2>/dev/null || true
+
+if [[ "${NF_EXIT}" -ne 0 ]]; then
+    log "Pipeline finished with errors (exit ${NF_EXIT}), check nextflow.log"
+    exit 1
+fi
+
+log "Done."
+exit 0

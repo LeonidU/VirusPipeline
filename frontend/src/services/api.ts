@@ -172,6 +172,32 @@ export async function getQueueStatus(): Promise<any> {
   return response.data;
 }
 
+export async function submitPipelinePaired(
+  fileR1: File,
+  fileR2: File,
+  parameters: PipelineParameters = {}
+): Promise<SubmitResponse> {
+  const formData = new FormData();
+  formData.append('file', fileR1);
+  formData.append('file_r2', fileR2);
+  formData.append('parameters', JSON.stringify(parameters));
+  formData.append('pipeline_type', parameters.pipeline_type || 'virus_annotation');
+  formData.append('priority', String(parameters.priority || 2));
+
+  const response = await axiosInstance.post('/pipeline/submit', formData, {
+    headers: {
+      'Content-Type': 'multipart/form-data',
+    },
+  });
+
+  if (response.data.success && response.data.data) {
+    return response.data.data;
+  }
+
+  return response.data;
+}
+
+
 /**
  * Get job statistics
  */
@@ -244,6 +270,7 @@ export async function checkHealth(): Promise<any> {
 const api = {
   // Pipeline
   submitPipeline,
+  submitPipelinePaired, 
   getPipelineTypes,
   
   // Jobs/Tasks - both naming conventions

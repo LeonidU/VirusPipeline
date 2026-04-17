@@ -23,7 +23,7 @@ logger = get_logger(__name__)
 # SQLAlchemy setup
 DATABASE_URL = os.getenv(
     "DATABASE_URL",
-    "postgresql://pipeline_user:password@postgres:5432/pipeline_db"
+    "postgresql://pipeline_user:f5wjZ6hNLUWmeDVE@postgres:5432/pipeline_db"
 )
 engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
