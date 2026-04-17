@@ -5,11 +5,13 @@ import { KrakenReportTable } from '../components/monitoring/KrakenReportTable';
 import { LcaResultsTable } from '../components/monitoring/LcaResultsTable';
 import { TaxonomySunburst } from '../components/monitoring/TaxonomySunburst';
 import api from '../services/api';
-import { 
-  Loader2, Download, TreeDeciduous, Table, 
+import {
+  Loader2, Download, TreeDeciduous, Table,
   PieChart, FileText, Filter, AlertCircle, Info,
-  FolderOpen, Database, RefreshCw, Check, ChevronRight
+  FolderOpen, Database, RefreshCw, Check, ChevronRight,
+  Trash2,
 } from 'lucide-react';
+
 
 // ============================================================
 // Types for Vera Pipeline Output
@@ -66,10 +68,13 @@ interface FolderInfo {
   path: string;
   has_report: boolean;
   has_lca: boolean;
+  has_results_json: boolean;
+  file_count: number;
   size?: number;
   last_modified?: string;
+  job_status?: string;        // NEW
+  pipeline_type?: string;     // NEW
 }
-
 // ============================================================
 // Kraken Report Parser
 // ============================================================
@@ -191,6 +196,169 @@ function calculateSummary(krakenReport: KrakenReportEntry[], lcaResults: LcaEntr
   };
 }
 
+function parseWfVeraResults(data: any): {
+  krakenReport: KrakenReportEntry[];
+  lcaResults: LcaEntry[];
+} {
+  const krakenReport: KrakenReportEntry[] = [];
+  const lcaResults: LcaEntry[] = [];
+
+  // ── Try to extract real Kraken2 report entries first ─────────
+  const k2reports = data.kraken2?.reports || {};
+  for (const sampleEntries of Object.values(k2reports) as any[][]) {
+    if (!Array.isArray(sampleEntries)) continue;
+    for (const entry of sampleEntries) {
+      if (entry.parse_error) continue;
+      krakenReport.push({
+        percentage: entry.percentage ?? 0,
+        cladeCounts: entry.reads_clade ?? 0,
+        taxonCounts: entry.reads_taxon ?? 0,
+        rank: mapRankCode(entry.rank ?? ''),
+        taxId: entry.taxid ?? 0,
+        name: entry.name ?? 'Unknown',
+        depth: rankToDepth(entry.rank ?? ''),
+      });
+    }
+  }
+
+  // ── Fall back to mmseqs2 nucleotide reports ──────────────────
+  if (krakenReport.length === 0) {
+    const mmReports = data.mmseqs2_nucleotide?.reports || {};
+    for (const sampleEntries of Object.values(mmReports) as any[][]) {
+      if (!Array.isArray(sampleEntries)) continue;
+      for (const entry of sampleEntries) {
+        if (entry.parse_error) continue;
+        krakenReport.push({
+          percentage: entry.percentage ?? 0,
+          cladeCounts: entry.reads_clade ?? 0,
+          taxonCounts: entry.reads_taxon ?? 0,
+          rank: mapRankCode(entry.rank ?? ''),
+          taxId: entry.taxid ?? 0,
+          name: entry.name ?? 'Unknown',
+          depth: rankToDepth(entry.rank ?? ''),
+        });
+      }
+    }
+  }
+
+  // ── Synthesize report from lca_summaries when no real entries ──
+  // This handles the case where toy databases didn't classify anything
+  // but we still want to show the pipeline ran and produced data.
+  if (krakenReport.length === 0) {
+    const k2lca = data.kraken2?.lca_summaries || {};
+    for (const [sample, summary] of Object.entries(k2lca) as [string, any][]) {
+      if (!summary || summary.parse_error) continue;
+
+      const total = summary.total_reads ?? 0;
+      const classified = summary.classified ?? 0;
+      const unclassified = summary.unclassified ?? 0;
+
+      if (total === 0) continue;
+
+      // Synthesize standard Kraken2-like rows
+      krakenReport.push({
+        percentage: total > 0 ? (unclassified / total) * 100 : 0,
+        cladeCounts: unclassified,
+        taxonCounts: unclassified,
+        rank: 'unclassified',
+        taxId: 0,
+        name: 'unclassified',
+        depth: 0,
+      });
+      krakenReport.push({
+        percentage: total > 0 ? (classified / total) * 100 : 0,
+        cladeCounts: classified,
+        taxonCounts: 0,
+        rank: 'root',
+        taxId: 1,
+        name: `root (${sample})`,
+        depth: 0,
+      });
+
+      // Add per-taxid synthetic rows from top_taxids
+      const topTaxids = summary.top_taxids || {};
+      for (const [taxid, count] of Object.entries(topTaxids) as [string, number][]) {
+        krakenReport.push({
+          percentage: total > 0 ? (Number(count) / total) * 100 : 0,
+          cladeCounts: Number(count),
+          taxonCounts: Number(count),
+          rank: 'species',
+          taxId: parseInt(taxid),
+          name: `TaxID ${taxid}`,
+          depth: 1,
+        });
+      }
+    }
+  }
+
+  // ── Extract LCA entries from Kraken2 LCA summaries ───────────
+  const k2lca = data.kraken2?.lca_summaries || {};
+  for (const [sample, summary] of Object.entries(k2lca) as [string, any][]) {
+    if (!summary || summary.parse_error) continue;
+
+    const topTaxids = summary.top_taxids || {};
+    for (const [taxid, count] of Object.entries(topTaxids)) {
+      lcaResults.push({
+        sequenceId: `${sample}_taxid_${taxid}`,
+        taxId: parseInt(taxid),
+        rank: '',
+        taxonName: `TaxID ${taxid}`,
+        lineage: `${count} reads`,
+      });
+    }
+
+    // If empty top_taxids but we have totals, add a summary LCA entry
+    if (Object.keys(topTaxids).length === 0 && (summary.total_reads ?? 0) > 0) {
+      lcaResults.push({
+        sequenceId: sample,
+        taxId: 0,
+        rank: 'sample',
+        taxonName: `${sample} (no classifications)`,
+        lineage: `${summary.total_reads} reads, ${summary.unclassified} unclassified`,
+      });
+    }
+  }
+
+  // ── Also try mmseqs2 LCA entries ─────────────────────────────
+  const mmLca = data.mmseqs2_nucleotide?.lca || {};
+  for (const sampleEntries of Object.values(mmLca) as any[][]) {
+    if (!Array.isArray(sampleEntries)) continue;
+    for (const entry of sampleEntries) {
+      if (entry.parse_error) continue;
+      lcaResults.push({
+        sequenceId: entry.query ?? '',
+        taxId: parseInt(entry.taxid ?? '0'),
+        rank: entry.rank ?? '',
+        taxonName: entry.name ?? `TaxID ${entry.taxid}`,
+        lineage: '',
+      });
+    }
+  }
+
+  return { krakenReport, lcaResults };
+}
+
+/** Map single-letter Kraken2 rank codes to full names */
+function mapRankCode(code: string): string {
+  const map: Record<string, string> = {
+    'U': 'unclassified', 'R': 'root', 'D': 'domain', 'K': 'kingdom',
+    'P': 'phylum', 'C': 'class', 'O': 'order', 'F': 'family',
+    'G': 'genus', 'S': 'species', 'S1': 'subspecies', 'S2': 'strain',
+    '-': 'no rank',
+  };
+  return map[code] || code.toLowerCase() || 'no rank';
+}
+
+/** Estimate tree depth from rank code */
+function rankToDepth(code: string): number {
+  const depths: Record<string, number> = {
+    'U': 0, 'R': 0, 'D': 1, 'K': 2, 'P': 3, 'C': 4,
+    'O': 5, 'F': 6, 'G': 7, 'S': 8, 'S1': 9, 'S2': 10,
+  };
+  return depths[code] ?? 6;
+}
+
+
 // ============================================================
 // API URL Helper
 // ============================================================
@@ -225,14 +393,15 @@ interface MinioFolderSelectorProps {
   loading: boolean;
 }
 
-const BUCKET_NAME = 'pipeline-outputs';
+const BUCKET_NAME = 'pipeline-data';
 
 const MinioFolderSelector: React.FC<MinioFolderSelectorProps> = ({ onFolderSelect, loading }) => {
   const [folders, setFolders] = useState<FolderInfo[]>([]);
   const [selectedFolder, setSelectedFolder] = useState<string>('');
   const [loadingFolders, setLoadingFolders] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
+  const [cleanupRunning, setCleanupRunning] = useState(false);
+  const [cleanupResult, setCleanupResult] = useState<string | null>(null);
   // Fetch folders on mount
   useEffect(() => {
     fetchFolders();
@@ -253,7 +422,36 @@ const MinioFolderSelector: React.FC<MinioFolderSelectorProps> = ({ onFolderSelec
       setLoadingFolders(false);
     }
   };
+const handleCleanup = async () => {
+  if (!confirm(
+    'This will permanently delete all FAILED, CANCELLED, and PENDING jobs ' +
+    'from the database AND remove their files from MinIO. ' +
+    'COMPLETED jobs will not be touched.\n\nContinue?'
+  )) return;
 
+  setCleanupRunning(true);
+  setCleanupResult(null);
+  try {
+    const response = await fetch(
+      `${API_BASE_URL}/api/v1/storage/cleanup/failed`,
+      { method: 'DELETE' }
+    );
+    if (!response.ok) {
+      const err = await response.json();
+      throw new Error(err.detail || 'Cleanup failed');
+    }
+    const data = await response.json();
+    setCleanupResult(
+      `Cleaned up ${data.deleted_jobs} job(s) and ${data.deleted_minio_objects} files`
+    );
+    // Reload folder list
+    await fetchFolders();
+  } catch (err: any) {
+    setCleanupResult(`Error: ${err.message}`);
+  } finally {
+    setCleanupRunning(false);
+  }
+};
   const handleLoadResults = () => {
     if (selectedFolder) {
       onFolderSelect(BUCKET_NAME, selectedFolder);
@@ -314,7 +512,41 @@ const MinioFolderSelector: React.FC<MinioFolderSelectorProps> = ({ onFolderSelec
           </button>
         </div>
       )}
+<div className="flex items-center justify-between mb-4">
+  <h3 className="text-lg font-semibold text-gray-800 flex items-center">
+    <Database className="w-5 h-5 mr-2 text-green-600" />
+    Available Pipeline Results
+  </h3>
+  <div className="flex items-center space-x-2">
+    <button
+      onClick={fetchFolders}
+      disabled={loadingFolders}
+      className="flex items-center space-x-1 px-3 py-1.5 text-sm border border-gray-300 rounded hover:bg-gray-50"
+    >
+      <RefreshCw className={`w-4 h-4 ${loadingFolders ? 'animate-spin' : ''}`} />
+      <span>Refresh</span>
+    </button>
+    <button
+      onClick={handleCleanup}
+      disabled={cleanupRunning}
+      className="flex items-center space-x-1 px-3 py-1.5 text-sm border border-red-300 text-red-700 rounded hover:bg-red-50 disabled:opacity-50"
+      title="Delete all failed/cancelled jobs and their files"
+    >
+      {cleanupRunning ? (
+        <Loader2 className="w-4 h-4 animate-spin" />
+      ) : (
+        <Trash2 className="w-4 h-4" />
+      )}
+      <span>Clean Up Failed</span>
+    </button>
+  </div>
+</div>
 
+{cleanupResult && (
+  <div className="mb-3 px-3 py-2 text-sm bg-blue-50 border border-blue-200 text-blue-800 rounded">
+    {cleanupResult}
+  </div>
+)}
       {/* Folder List with Details */}
       {folders.length > 0 && (
         <div className="border border-gray-200 rounded-lg overflow-hidden">
@@ -333,15 +565,33 @@ const MinioFolderSelector: React.FC<MinioFolderSelectorProps> = ({ onFolderSelec
                     ? 'bg-green-50 border-l-4 border-l-green-500'
                     : 'hover:bg-gray-50'
                 }`}
-              >
+              > 
+              <div className="text-xs text-gray-500 flex items-center gap-2">
+  {folder.job_status && (
+    <span className={`px-1.5 py-0.5 rounded font-medium ${
+      folder.job_status === 'COMPLETED' ? 'bg-green-100 text-green-700' :
+      folder.job_status === 'FAILED'    ? 'bg-red-100 text-red-700' :
+      folder.job_status === 'RUNNING'   ? 'bg-blue-100 text-blue-700' :
+                                          'bg-gray-100 text-gray-700'
+    }`}>
+      {folder.job_status}
+    </span>
+  )}
+  {folder.has_results_json && <span className="text-purple-600">✓ wf-vera</span>}
+  {folder.has_report && <span className="text-green-600">✓ Report</span>}
+  {folder.has_lca && <span className="text-blue-600">✓ LCA</span>}
+</div>
                 <div className="flex items-center space-x-3">
                   <FolderOpen className={`w-5 h-5 ${selectedFolder === folder.name ? 'text-green-600' : 'text-gray-400'}`} />
                   <div>
                     <div className="font-medium text-gray-800">{folder.name}</div>
                     <div className="text-xs text-gray-500">
-                      {folder.has_report && <span className="text-green-600 mr-2">✓ Report</span>}
-                      {folder.has_lca && <span className="text-blue-600">✓ LCA</span>}
-                      {!folder.has_report && !folder.has_lca && <span className="text-gray-400">No results</span>}
+					   {folder.has_results_json && <span className="text-purple-600 mr-2">✓ wf-vera</span>}
+					   {folder.has_report && <span className="text-green-600 mr-2">✓ Report</span>}
+					   {folder.has_lca && <span className="text-blue-600 mr-2">✓ LCA</span>}
+					   {!folder.has_results_json && !folder.has_report && !folder.has_lca && (
+						 <span className="text-gray-400">No results</span>
+					   )}
                     </div>
                   </div>
                 </div>
@@ -360,7 +610,7 @@ const MinioFolderSelector: React.FC<MinioFolderSelectorProps> = ({ onFolderSelec
         <div className="text-center py-8 text-gray-500 bg-gray-50 rounded-lg">
           <FolderOpen className="w-12 h-12 mx-auto mb-3 text-gray-400" />
           <p>No Vera pipeline results found</p>
-          <p className="text-sm mt-1">Results should contain sample1_report and sample1_lca.tsv files</p>
+          <p className="text-sm mt-1">Run a pipeline first — results will appear here automatically</p>
         </div>
       )}
 
@@ -536,54 +786,81 @@ const Results: React.FC = () => {
   const [currentFolder, setCurrentFolder] = useState<{ bucket: string; folder: string } | null>(null);
 
   // Handle folder selection from MinIO
-  const handleFolderSelect = useCallback(async (bucket: string, folder: string) => {
-    setLoading(true);
-    setError(null);
+const handleFolderSelect = useCallback(async (bucket: string, folder: string) => {
+  setLoading(true);
+  setError(null);
+  
+  try {
+    const response = await fetch(
+      `${API_BASE_URL}/api/v1/storage/vera-results/${bucket}/${folder}`
+    );
     
-    try {
-      const response = await fetch(`${API_BASE_URL}/api/v1/storage/vera-results/${bucket}/${folder}`);
-      
-      if (!response.ok) {
-        const errorData = await response.json();
-        throw new Error(errorData.detail || 'Failed to fetch results');
-      }
-      
-      const data = await response.json();
-      
-      let krakenReport: KrakenReportEntry[] = [];
-      let lcaResults: LcaEntry[] = [];
-      
+    if (!response.ok) {
+      const errorData = await response.json();
+      throw new Error(errorData.detail || 'Failed to fetch results');
+    }
+    
+    const data = await response.json();
+    
+    let krakenReport: KrakenReportEntry[] = [];
+    let lcaResults: LcaEntry[] = [];
+    
+    if (data.format === 'wf-vera' && data.results_json) {
+      // ── New wf-vera format ─────────────────────────────────
+      const parsed = parseWfVeraResults(data.results_json);
+      krakenReport = parsed.krakenReport;
+      lcaResults = parsed.lcaResults;
+    } else {
+      // ── Legacy format ──────────────────────────────────────
       if (data.report_content) {
         krakenReport = parseKrakenReport(data.report_content);
       }
-      
       if (data.lca_content) {
         lcaResults = parseLcaResults(data.lca_content);
       }
-      
-      if (krakenReport.length === 0 && lcaResults.length === 0) {
+    }
+    
+    // If pipeline ran successfully but classified nothing, show an
+    // informational entry instead of erroring out.
+    if (krakenReport.length === 0 && lcaResults.length === 0) {
+      const isWfVeraSuccess = data.format === 'wf-vera'
+        && data.results_json?.success === true;
+
+      if (isWfVeraSuccess) {
+        krakenReport.push({
+          percentage: 100,
+          cladeCounts: 0,
+          taxonCounts: 0,
+          rank: 'unclassified',
+          taxId: 0,
+          name: 'No taxa classified (pipeline succeeded but databases produced no matches)',
+          depth: 0,
+        });
+      } else {
         throw new Error('No valid data found in the selected folder');
       }
-      
-      const taxonomyTree = buildTaxonomyTree(krakenReport);
-      const summary = calculateSummary(krakenReport, lcaResults);
-      
-      setResults({
-        krakenReport,
-        lcaResults,
-        taxonomyTree,
-        summary
-      });
-      
-      setCurrentFolder({ bucket, folder });
-      
-    } catch (err: any) {
-      setError(err.message || 'Failed to load results');
-      setResults(null);
-    } finally {
-      setLoading(false);
     }
-  }, []);
+    
+    const taxonomyTree = buildTaxonomyTree(krakenReport);
+    const summary = calculateSummary(krakenReport, lcaResults);
+    
+    setResults({
+      krakenReport,
+      lcaResults,
+      taxonomyTree,
+      summary
+    });
+    
+    setCurrentFolder({ bucket, folder });
+    
+  } catch (err: any) {
+    setError(err.message || 'Failed to load results');
+    setResults(null);
+  } finally {
+    setLoading(false);
+  }
+}, []);
+
 
   // Filter data based on rank and percentage
   const filteredReport = useMemo(() => {
