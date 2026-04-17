@@ -86,8 +86,8 @@ def execute_pipeline(
 
         # Storage configuration
         minio_endpoint = os.getenv("MINIO_ENDPOINT", "minio:9000")
-        minio_access_key = os.getenv("MINIO_ACCESS_KEY", "minioadmin")
-        minio_secret_key = os.getenv("MINIO_SECRET_KEY", "minioadmin")
+        minio_access_key = os.getenv("MINIO_ACCESS_KEY", "")
+        minio_secret_key = os.getenv("MINIO_SECRET_KEY", "")
         input_bucket = os.getenv("MINIO_INPUT_BUCKET", "pipeline-inputs")
         output_bucket = os.getenv("MINIO_OUTPUT_BUCKET", "pipeline-outputs")
 

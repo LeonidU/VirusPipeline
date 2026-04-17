@@ -7,8 +7,10 @@ services:
     container_name: pipeline_postgres
     environment:
       POSTGRES_USER: pipeline_user
-      POSTGRES_PASSWORD: pipeline_password
+      POSTGRES_PASSWORD: f5wjZ6hNLUWmeDVE
       POSTGRES_DB: pipeline_db
+      MINIO_ACCESS_KEY: sexy_minioadmin
+      MINIO_SECRET_KEY: y4YWJXuXW84Wx
     volumes:
       - postgres_data:/var/lib/postgresql/data
     ports:
@@ -41,8 +43,10 @@ services:
     container_name: pipeline_minio
     command: server /data --console-address ":9001"
     environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin
+      MINIO_ROOT_USER: sexy_minioadmin
+      MINIO_ROOT_PASSWORD: y4YWJXuXW84Wx
+      MINIO_ACCESS_KEY: sexy_minioadmin
+      MINIO_SECRET_KEY: y4YWJXuXW84Wx
     volumes:
       - minio_data:/data
     ports:
@@ -62,10 +66,12 @@ services:
       dockerfile: Dockerfile
     container_name: pipeline_backend
     environment:
-      DATABASE_URL: postgresql://pipeline_user:pipeline_password@postgres:5432/pipeline_db
+      DATABASE_URL: postgresql://pipeline_user:f5wjZ6hNLUWmeDVE@postgres:5432/pipeline_db
       CELERY_BROKER_URL: redis://redis:6379/0
       CELERY_RESULT_BACKEND: redis://redis:6379/1
       MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: sexy_minioadmin
+      MINIO_SECRET_KEY: y4YWJXuXW84Wx
     volumes:
       - ./backend:/app
     ports:
@@ -84,10 +90,13 @@ services:
       dockerfile: Dockerfile
     container_name: pipeline_worker
     environment:
-      DATABASE_URL: postgresql://pipeline_user:pipeline_password@postgres:5432/pipeline_db
+      DATABASE_URL: postgresql://pipeline_user:f5wjZ6hNLUWmeDVE@postgres:5432/pipeline_db
       CELERY_BROKER_URL: redis://redis:6379/0
       CELERY_RESULT_BACKEND: redis://redis:6379/1
       MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: sexy_minioadmin
+      MINIO_SECRET_KEY: y4YWJXuXW84Wx
+
     user: "0:0"
     volumes:
       - ./workers:/app
@@ -107,9 +116,12 @@ services:
       dockerfile: Dockerfile
     container_name: pipeline_beat
     environment:
-      DATABASE_URL: postgresql://pipeline_user:pipeline_password@postgres:5432/pipeline_db
+      DATABASE_URL: postgresql://pipeline_user:f5wjZ6hNLUWmeDVE@postgres:5432/pipeline_db
       CELERY_BROKER_URL: redis://redis:6379/0
       CELERY_RESULT_BACKEND: redis://redis:6379/1
+      MINIO_ACCESS_KEY: sexy_minioadmin
+      MINIO_SECRET_KEY: y4YWJXuXW84Wx
+
     volumes:
       - ./workers:/app
     depends_on:
