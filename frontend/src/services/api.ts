@@ -1,17 +1,37 @@
 // frontend/src/services/api.ts
 /**
  * API service for Pipeline System backend.
+ *
+ * In production, nginx proxies /api/* to the backend, so we use
+ * a relative URL.  No hardcoded IPs or hostnames needed.
  */
 
 import axios, { AxiosInstance } from 'axios';
 
-// API base URL
-const API_BASE_URL = process.env.REACT_APP_API_URL || 'http://localhost:8000/api/v1';
+// ── API Base URL ───────────────────────────────────────────────
+// Priority:
+//   1. VITE_API_URL env var (if set at build time)
+//   2. Relative URL "/api/v1" (works with nginx proxy on any host)
+function getApiBaseUrl(): string {
+  // Build-time env var override
+  if (typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_URL) {
+    const url = import.meta.env.VITE_API_URL;
+    // Ensure it ends with /api/v1
+    return url.endsWith('/api/v1') ? url : `${url}/api/v1`;
+  }
+
+  // Dev server on port 3000 (Vite proxy handles /api)
+  // Production nginx handles /api proxy
+  // Both cases: use relative URL
+  return '/api/v1';
+}
+
+const API_BASE_URL = getApiBaseUrl();
 
 // Create axios instance
 const axiosInstance: AxiosInstance = axios.create({
   baseURL: API_BASE_URL,
-  timeout: 30000,
+  timeout: 60000,
   headers: {
     'Content-Type': 'application/json',
   },
@@ -86,6 +106,7 @@ export async function submitPipeline(
     headers: {
       'Content-Type': 'multipart/form-data',
     },
+    timeout: 120000,
   });
 
   // Handle wrapped response format
@@ -97,81 +118,8 @@ export async function submitPipeline(
 }
 
 /**
- * Get available pipeline types
+ * Submit a pipeline job with paired-end FASTQ files (R1 + R2)
  */
-export async function getPipelineTypes(): Promise<PipelineType[]> {
-  const response = await axiosInstance.get('/pipeline/types');
-  return response.data;
-}
-
-// ============================================================
-// Job/Task Status Functions
-// ============================================================
-
-/**
- * Get task status (alias for getJobStatus for frontend compatibility)
- */
-export async function getTaskStatus(taskId: string): Promise<TaskStatusResponse> {
-  const response = await axiosInstance.get(`/jobs/${taskId}/status`);
-  
-  // Normalize response to include taskId
-  return {
-    taskId: taskId,
-    ...response.data
-  };
-}
-
-/**
- * Get job status
- */
-export async function getJobStatus(jobId: string): Promise<TaskStatusResponse> {
-  return getTaskStatus(jobId);
-}
-
-/**
- * Get full job details
- */
-export async function getJob(jobId: string): Promise<any> {
-  const response = await axiosInstance.get(`/jobs/${jobId}`);
-  return response.data;
-}
-
-/**
- * Cancel a job
- */
-export async function cancelJob(jobId: string): Promise<any> {
-  const response = await axiosInstance.post(`/jobs/${jobId}/cancel`);
-  return response.data;
-}
-
-/**
- * Cancel a task (alias for cancelJob)
- */
-export async function cancelTask(taskId: string): Promise<any> {
-  return cancelJob(taskId);
-}
-
-/**
- * List jobs
- */
-export async function listJobs(params?: {
-  status?: string;
-  pipeline_type?: string;
-  limit?: number;
-  offset?: number;
-}): Promise<any> {
-  const response = await axiosInstance.get('/jobs', { params });
-  return response.data;
-}
-
-/**
- * Get queue status
- */
-export async function getQueueStatus(): Promise<any> {
-  const response = await axiosInstance.get('/jobs/queue/status');
-  return response.data;
-}
-
 export async function submitPipelinePaired(
   fileR1: File,
   fileR2: File,
@@ -188,6 +136,7 @@ export async function submitPipelinePaired(
     headers: {
       'Content-Type': 'multipart/form-data',
     },
+    timeout: 120000,
   });
 
   if (response.data.success && response.data.data) {
@@ -197,10 +146,59 @@ export async function submitPipelinePaired(
   return response.data;
 }
 
-
 /**
- * Get job statistics
+ * Get available pipeline types
  */
+export async function getPipelineTypes(): Promise<PipelineType[]> {
+  const response = await axiosInstance.get('/pipeline/types');
+  return response.data;
+}
+
+// ============================================================
+// Job/Task Status Functions
+// ============================================================
+
+export async function getTaskStatus(taskId: string): Promise<TaskStatusResponse> {
+  const response = await axiosInstance.get(`/jobs/${taskId}/status`);
+  return {
+    taskId: taskId,
+    ...response.data
+  };
+}
+
+export async function getJobStatus(jobId: string): Promise<TaskStatusResponse> {
+  return getTaskStatus(jobId);
+}
+
+export async function getJob(jobId: string): Promise<any> {
+  const response = await axiosInstance.get(`/jobs/${jobId}`);
+  return response.data;
+}
+
+export async function cancelJob(jobId: string): Promise<any> {
+  const response = await axiosInstance.post(`/jobs/${jobId}/cancel`);
+  return response.data;
+}
+
+export async function cancelTask(taskId: string): Promise<any> {
+  return cancelJob(taskId);
+}
+
+export async function listJobs(params?: {
+  status?: string;
+  pipeline_type?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<any> {
+  const response = await axiosInstance.get('/jobs', { params });
+  return response.data;
+}
+
+export async function getQueueStatus(): Promise<any> {
+  const response = await axiosInstance.get('/jobs/queue/status');
+  return response.data;
+}
+
 export async function getJobStatistics(): Promise<any> {
   const response = await axiosInstance.get('/jobs/statistics/summary');
   return response.data;
@@ -210,32 +208,20 @@ export async function getJobStatistics(): Promise<any> {
 // Results Functions
 // ============================================================
 
-/**
- * Get job results
- */
 export async function getResults(jobId: string): Promise<JobResult> {
   const response = await axiosInstance.get(`/results/${jobId}`);
   return response.data;
 }
 
-/**
- * Get task results (alias for getResults)
- */
 export async function getTaskResults(taskId: string): Promise<JobResult> {
   return getResults(taskId);
 }
 
-/**
- * Get result files list
- */
 export async function getResultFiles(jobId: string): Promise<{ files: string[] }> {
   const response = await axiosInstance.get(`/results/${jobId}/files`);
   return response.data;
 }
 
-/**
- * Download a result file
- */
 export async function downloadResultFile(jobId: string, filename: string): Promise<Blob> {
   const response = await axiosInstance.get(`/results/${jobId}/files/${filename}`, {
     responseType: 'blob',
@@ -243,9 +229,6 @@ export async function downloadResultFile(jobId: string, filename: string): Promi
   return response.data;
 }
 
-/**
- * Get job logs
- */
 export async function getJobLogs(jobId: string): Promise<{ job_id: string; logs: string | null }> {
   const response = await axiosInstance.get(`/results/${jobId}/logs`);
   return response.data;
@@ -255,25 +238,22 @@ export async function getJobLogs(jobId: string): Promise<{ job_id: string; logs:
 // Health Check
 // ============================================================
 
-/**
- * Check API health
- */
 export async function checkHealth(): Promise<any> {
   const response = await axiosInstance.get('/monitoring/health');
   return response.data;
 }
 
 // ============================================================
-// API Object (for compatibility with different import styles)
+// API Object
 // ============================================================
 
 const api = {
   // Pipeline
   submitPipeline,
-  submitPipelinePaired, 
+  submitPipelinePaired,
   getPipelineTypes,
   
-  // Jobs/Tasks - both naming conventions
+  // Jobs/Tasks
   getTaskStatus,
   getJobStatus,
   getJob,
@@ -297,5 +277,4 @@ const api = {
   axios: axiosInstance,
 };
 
-// Default export
 export default api;
