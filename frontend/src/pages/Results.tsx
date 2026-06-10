@@ -203,10 +203,9 @@ function parseWfVeraResults(data: any): {
   const krakenReport: KrakenReportEntry[] = [];
   const lcaResults: LcaEntry[] = [];
 
-  // ── Try to extract real Kraken2 report entries first ─────────
+  // ── Extract Kraken2 report entries ───────────────────────────
   const k2reports = data.kraken2?.reports || {};
   for (const sampleEntries of Object.values(k2reports) as any[][]) {
-    if (!Array.isArray(sampleEntries)) continue;
     for (const entry of sampleEntries) {
       if (entry.parse_error) continue;
       krakenReport.push({
@@ -221,11 +220,10 @@ function parseWfVeraResults(data: any): {
     }
   }
 
-  // ── Fall back to mmseqs2 nucleotide reports ──────────────────
+  // If no Kraken2 reports, try MMseqs2 nucleotide reports (same format)
   if (krakenReport.length === 0) {
     const mmReports = data.mmseqs2_nucleotide?.reports || {};
     for (const sampleEntries of Object.values(mmReports) as any[][]) {
-      if (!Array.isArray(sampleEntries)) continue;
       for (const entry of sampleEntries) {
         if (entry.parse_error) continue;
         krakenReport.push({
@@ -241,61 +239,11 @@ function parseWfVeraResults(data: any): {
     }
   }
 
-  // ── Synthesize report from lca_summaries when no real entries ──
-  // This handles the case where toy databases didn't classify anything
-  // but we still want to show the pipeline ran and produced data.
-  if (krakenReport.length === 0) {
-    const k2lca = data.kraken2?.lca_summaries || {};
-    for (const [sample, summary] of Object.entries(k2lca) as [string, any][]) {
-      if (!summary || summary.parse_error) continue;
-
-      const total = summary.total_reads ?? 0;
-      const classified = summary.classified ?? 0;
-      const unclassified = summary.unclassified ?? 0;
-
-      if (total === 0) continue;
-
-      // Synthesize standard Kraken2-like rows
-      krakenReport.push({
-        percentage: total > 0 ? (unclassified / total) * 100 : 0,
-        cladeCounts: unclassified,
-        taxonCounts: unclassified,
-        rank: 'unclassified',
-        taxId: 0,
-        name: 'unclassified',
-        depth: 0,
-      });
-      krakenReport.push({
-        percentage: total > 0 ? (classified / total) * 100 : 0,
-        cladeCounts: classified,
-        taxonCounts: 0,
-        rank: 'root',
-        taxId: 1,
-        name: `root (${sample})`,
-        depth: 0,
-      });
-
-      // Add per-taxid synthetic rows from top_taxids
-      const topTaxids = summary.top_taxids || {};
-      for (const [taxid, count] of Object.entries(topTaxids) as [string, number][]) {
-        krakenReport.push({
-          percentage: total > 0 ? (Number(count) / total) * 100 : 0,
-          cladeCounts: Number(count),
-          taxonCounts: Number(count),
-          rank: 'species',
-          taxId: parseInt(taxid),
-          name: `TaxID ${taxid}`,
-          depth: 1,
-        });
-      }
-    }
-  }
-
   // ── Extract LCA entries from Kraken2 LCA summaries ───────────
   const k2lca = data.kraken2?.lca_summaries || {};
   for (const [sample, summary] of Object.entries(k2lca) as [string, any][]) {
-    if (!summary || summary.parse_error) continue;
-
+    if (summary.parse_error) continue;
+    // Create an LCA entry per top taxid
     const topTaxids = summary.top_taxids || {};
     for (const [taxid, count] of Object.entries(topTaxids)) {
       lcaResults.push({
@@ -306,23 +254,11 @@ function parseWfVeraResults(data: any): {
         lineage: `${count} reads`,
       });
     }
-
-    // If empty top_taxids but we have totals, add a summary LCA entry
-    if (Object.keys(topTaxids).length === 0 && (summary.total_reads ?? 0) > 0) {
-      lcaResults.push({
-        sequenceId: sample,
-        taxId: 0,
-        rank: 'sample',
-        taxonName: `${sample} (no classifications)`,
-        lineage: `${summary.total_reads} reads, ${summary.unclassified} unclassified`,
-      });
-    }
   }
 
-  // ── Also try mmseqs2 LCA entries ─────────────────────────────
+  // Also try mmseqs2 LCA entries
   const mmLca = data.mmseqs2_nucleotide?.lca || {};
   for (const sampleEntries of Object.values(mmLca) as any[][]) {
-    if (!Array.isArray(sampleEntries)) continue;
     for (const entry of sampleEntries) {
       if (entry.parse_error) continue;
       lcaResults.push({
@@ -363,23 +299,14 @@ function rankToDepth(code: string): number {
 // API URL Helper
 // ============================================================
 
-// Get the API base URL - works in both dev (Vite proxy) and production (Docker)
+// Uses relative URL — nginx proxies /api to the backend.
+// Works on localhost, 111.88.228.152, or any domain automatically.
 const getApiBaseUrl = (): string => {
-  // Check for Vite environment variable
   if (typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_URL) {
     return import.meta.env.VITE_API_URL;
   }
-  // Check for React environment variable
-  if (typeof process !== 'undefined' && process.env?.REACT_APP_API_URL) {
-    return process.env.REACT_APP_API_URL;
-  }
-  // Default: use relative URL for Vite dev proxy, or same-origin for production
-  // If running on port 3000 (dev), use backend directly
-  if (typeof window !== 'undefined' && window.location.port === '3000') {
-    return 'http://localhost:8000';
-  }
-  // Production: assume API is on same host or use backend service name
-  return 'http://localhost:8000';
+  // Relative URL — nginx handles proxying to backend
+  return '';
 };
 
 const API_BASE_URL = getApiBaseUrl();
@@ -820,25 +747,8 @@ const handleFolderSelect = useCallback(async (bucket: string, folder: string) =>
       }
     }
     
-    // If pipeline ran successfully but classified nothing, show an
-    // informational entry instead of erroring out.
     if (krakenReport.length === 0 && lcaResults.length === 0) {
-      const isWfVeraSuccess = data.format === 'wf-vera'
-        && data.results_json?.success === true;
-
-      if (isWfVeraSuccess) {
-        krakenReport.push({
-          percentage: 100,
-          cladeCounts: 0,
-          taxonCounts: 0,
-          rank: 'unclassified',
-          taxId: 0,
-          name: 'No taxa classified (pipeline succeeded but databases produced no matches)',
-          depth: 0,
-        });
-      } else {
-        throw new Error('No valid data found in the selected folder');
-      }
+      throw new Error('No valid data found in the selected folder');
     }
     
     const taxonomyTree = buildTaxonomyTree(krakenReport);

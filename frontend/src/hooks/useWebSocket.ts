@@ -8,7 +8,17 @@ interface WebSocketMessage {
   timestamp?: string;
 }
 
-export const useWebSocket = (url: string = 'ws://localhost:8000/ws') => {
+/**
+ * Build WebSocket URL from current browser location.
+ * Nginx proxies /ws to backend, so this works on any host.
+ */
+function getDefaultWsUrl(): string {
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${protocol}//${window.location.host}/ws`;
+}
+
+export const useWebSocket = (url?: string) => {
+  const wsUrl = url || getDefaultWsUrl();
   const [isConnected, setIsConnected] = useState(false);
   const [lastMessage, setLastMessage] = useState<WebSocketMessage | null>(null);
   const ws = useRef<WebSocket | null>(null);
@@ -17,13 +27,12 @@ export const useWebSocket = (url: string = 'ws://localhost:8000/ws') => {
 
   const connect = useCallback(() => {
     try {
-      ws.current = new WebSocket(`${url}?client_id=${clientId.current}`);
+      ws.current = new WebSocket(`${wsUrl}?client_id=${clientId.current}`);
 
       ws.current.onopen = () => {
         console.log('WebSocket connected');
         setIsConnected(true);
         
-        // Clear reconnect timeout
         if (reconnectTimeout.current) {
           clearTimeout(reconnectTimeout.current);
           reconnectTimeout.current = null;
@@ -44,7 +53,6 @@ export const useWebSocket = (url: string = 'ws://localhost:8000/ws') => {
         setIsConnected(false);
         ws.current = null;
 
-        // Attempt to reconnect after 3 seconds
         reconnectTimeout.current = setTimeout(() => {
           connect();
         }, 3000);
@@ -52,7 +60,7 @@ export const useWebSocket = (url: string = 'ws://localhost:8000/ws') => {
     } catch (error) {
       console.error('Failed to connect WebSocket:', error);
     }
-  }, [url]);
+  }, [wsUrl]);
 
   const disconnect = useCallback(() => {
     if (reconnectTimeout.current) {
