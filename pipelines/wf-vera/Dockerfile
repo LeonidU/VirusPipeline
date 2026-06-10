@@ -1,5 +1,7 @@
 FROM ubuntu:22.04
 
+ENV NXF_VERSION=26.04.3
+ENV NXF_SYNTAX_PARSER=v1
 ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update --quiet \
     && apt-get install --no-install-recommends --yes --quiet \
