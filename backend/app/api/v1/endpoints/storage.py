@@ -19,6 +19,9 @@ from app.core.config import settings
 from app.db.session import get_db
 from app.models.job import Job, JobStatus
 
+from app.core.auth import get_current_user
+from app.models.user import User
+
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/storage", tags=["storage"])
@@ -110,6 +113,7 @@ async def list_folders(
         description="If true, show all folders. If false (default), only show folders for COMPLETED jobs.",
     ),
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     """
     List folders in a bucket that contain pipeline results.
@@ -207,6 +211,10 @@ async def list_folders(
                 continue
 
             job = jobs_by_id.get(folder_name)
+            # Ownership: non-admins only see their own jobs
+            if not current_user.is_admin:
+                if job is None or job.submitted_by != current_user.username:
+                    continue
             job_status = None
             pipeline_type = None
             if job:
@@ -252,7 +260,12 @@ async def list_folders(
 # ============================================================
 
 @router.get("/vera-results/{bucket}/{folder}", response_model=VeraResultsResponse)
-async def get_vera_results(bucket: str, folder: str):
+async def get_vera_results(
+    bucket: str,
+    folder: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """
     Fetch pipeline results for a JOB folder.
 
@@ -262,6 +275,9 @@ async def get_vera_results(bucket: str, folder: str):
 
     Returns all found data. Frontend prefers raw files when available.
     """
+    job = db.query(Job).filter(Job.job_id == folder).first()
+    if not current_user.is_admin and (job is None or job.submitted_by != current_user.username):
+        raise HTTPException(status_code=403, detail="You do not have access to this result")
     try:
         client = get_minio_client()
         if not client.bucket_exists(bucket):

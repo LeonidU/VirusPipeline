@@ -17,6 +17,8 @@ from app.schemas.pipeline import PipelineSubmit, PipelineResponse, SubmitRespons
 from app.models.job import JobPriority, JobStatus
 from app.core.exceptions import PipelineNotFoundException
 from app.core.config import settings
+from app.core.auth import get_current_user
+from app.models.user import User
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -39,6 +41,7 @@ async def submit_pipeline(
     pipeline_type: str = Form(default="virus_identification", description="Pipeline type"),
     priority: int = Form(default=2, description="Job priority (1-4)"),
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
 ):
     """
     Submit a new pipeline for execution with file upload.
@@ -154,7 +157,7 @@ async def submit_pipeline(
             parameters=params_dict,
             input_data=input_data,
             priority=priority_enum,
-            submitted_by=params_dict.get("submitted_by"),
+            submitted_by=current_user.username,
             source_ip=client_ip,
             input_file_path=input_file_path,
         )

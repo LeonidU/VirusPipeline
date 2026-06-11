@@ -72,6 +72,10 @@ services:
       MINIO_ENDPOINT: minio:9000
       MINIO_ACCESS_KEY: sexy_minioadmin
       MINIO_SECRET_KEY: y4YWJXuXW84Wx
+      JWT_SECRET_KEY: FpTLsJxbvh01kF0Pf3T1wvNheXW2NZQgi30OC5iCA61
+      ADMIN_USERNAME: admin
+      ADMIN_PASSWORD: JAETO36Phe1BcLR163BFPwk2TZDDpn1s
+      ADMIN_EMAIL: you@example.org
     volumes:
       - ./backend:/app
     ports:

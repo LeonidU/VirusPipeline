@@ -1,6 +1,7 @@
 # backend/app/db/base.py
 from app.models.base import Base, Pipeline
 from app.models.job import Job
-#from app.models.pipeline import 
+from app.models.user import User  # noqa: F401  (must be imported so create_all() sees `users`)
+#from app.models.pipeline import
 
-# Import all models here for Alembic to detect
+# Import all models here for create_all()/Alembic to detect

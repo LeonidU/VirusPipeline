@@ -11,10 +11,17 @@ from app.api.v1.endpoints.jobs import router as jobs_router
 from app.api.v1.endpoints.monitoring import router as monitoring_router
 from app.api.v1.endpoints.results import router as results_router
 from app.api.v1.endpoints.storage import router as storage_router
+from app.api.v1.endpoints.auth import router as auth_router
+from app.api.v1.endpoints.users import router as users_router
 
 api_router = APIRouter()
 
-# Include all endpoint routers
+# Auth endpoints: /api/v1/auth/...
+api_router.include_router(auth_router)
+
+# Admin user-management endpoints: /api/v1/users/...
+api_router.include_router(users_router)
+
 # Pipeline endpoints: /api/v1/pipeline/...
 api_router.include_router(pipeline_router, prefix="/pipeline")
 
