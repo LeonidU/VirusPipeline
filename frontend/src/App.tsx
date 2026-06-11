@@ -1,20 +1,36 @@
 // frontend/src/App.tsx
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+import { LogOut, ShieldCheck, Loader2 } from 'lucide-react';
 import { Navigation } from './components/common/Navigation';
 import HomePage from './pages/HomePage';
 import SubmitPipeline from './pages/SubmitPipeline';
 import JobMonitoring from './pages/JobMonitoring';
 import Results from './pages/Results';
+import Auth from './pages/Auth';
+import Admin from './pages/Admin';
+import { authService, User } from './services/auth';
+import { installHttpInterceptor } from './services/http';
 import './styles/globals.css';
 
+// Attach the bearer token to every /api request (and bounce on 401).
+installHttpInterceptor();
+
 function App() {
+  const [user, setUser] = useState<User | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
+
   const [currentPage, setCurrentPage] = useState('home');
   const [history, setHistory] = useState<string[]>([]);
   const [globalTaskId, setGlobalTaskId] = useState('');
 
-  // Wrapped navigation: records where we came from so "Back" can return there.
-  // Every page already calls setCurrentPage, so routing them through this
-  // keeps the history without touching any page component.
+  // On load, validate any stored token.
+  useEffect(() => {
+    authService
+      .me()
+      .then((u) => setUser(u))
+      .finally(() => setAuthChecked(true));
+  }, []);
+
   const navigateTo = (page: string) => {
     if (page === currentPage) return;
     setHistory((prev) => [...prev, currentPage]);
@@ -29,6 +45,13 @@ function App() {
     });
   };
 
+  const handleLogout = () => {
+    authService.logout();
+    setUser(null);
+    setCurrentPage('home');
+    setHistory([]);
+  };
+
   const renderPage = () => {
     switch (currentPage) {
       case 'home':
@@ -39,13 +62,51 @@ function App() {
         return <JobMonitoring globalTaskId={globalTaskId} />;
       case 'results':
         return <Results />;
+      case 'admin':
+        return user?.is_admin ? <Admin /> : <HomePage setCurrentPage={navigateTo} />;
       default:
         return <HomePage setCurrentPage={navigateTo} />;
     }
   };
 
+  // Block the app until we know whether the session is valid.
+  if (!authChecked) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-green-50">
+        <Loader2 className="w-8 h-8 animate-spin text-green-600" />
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <Auth onAuthed={setUser} />;
+  }
+
   return (
     <div className="min-h-screen">
+      {/* Account bar */}
+      <div className="bg-white border-b border-gray-200 px-4 py-2 flex items-center justify-end gap-3 text-sm">
+        <span className="text-gray-600">
+          Signed in as <span className="font-medium text-gray-900">{user.username}</span>
+        </span>
+        {user.is_admin && (
+          <button
+            onClick={() => navigateTo('admin')}
+            className="flex items-center gap-1 px-2.5 py-1 rounded text-green-700 hover:bg-green-50"
+          >
+            <ShieldCheck className="w-4 h-4" />
+            Admin
+          </button>
+        )}
+        <button
+          onClick={handleLogout}
+          className="flex items-center gap-1 px-2.5 py-1 rounded text-gray-700 hover:bg-gray-100"
+        >
+          <LogOut className="w-4 h-4" />
+          Log out
+        </button>
+      </div>
+
       <Navigation
         currentPage={currentPage}
         setCurrentPage={navigateTo}

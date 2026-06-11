@@ -14,6 +14,9 @@ from app.models.job import Job, JobStatus
 from app.services.storage_service import get_storage_service
 from app.schemas.job import GetResultsResponse
 
+from app.core.auth import get_current_user
+from app.models.user import User
+
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/results", tags=["results"])
@@ -22,7 +25,8 @@ router = APIRouter(prefix="/results", tags=["results"])
 @router.get("/{job_id}")
 async def get_results(
     job_id: str,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
 ):
     """
     Get results for a completed job.
@@ -32,7 +36,8 @@ async def get_results(
         
         if not job:
             raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
-        
+        if not current_user.is_admin and job.submitted_by != current_user.username:
+            raise HTTPException(status_code=403, detail="You do not have access to this job")
         status_value = job.status.value if hasattr(job.status, 'value') else str(job.status)
         
         # Get result data from either output_data or result column
@@ -82,7 +87,8 @@ async def get_results(
 @router.get("/{job_id}/files")
 async def list_result_files(
     job_id: str,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
 ):
     """
     List output files for a job.
@@ -91,7 +97,8 @@ async def list_result_files(
     
     if not job:
         raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
-    
+    if not current_user.is_admin and job.submitted_by != current_user.username:
+            raise HTTPException(status_code=403, detail="You do not have access to this job")    
     if not job.output_path:
         return {"files": []}
     

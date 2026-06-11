@@ -7,13 +7,13 @@ import logging
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.core.config import settings
-from app.db.session import engine
+from app.db.session import engine, SessionLocal
 from app.db.base import Base
 from app.api.v1.router import api_router
 from app.api.websocket.handlers import router as websocket_router
+from app.core.auth import ensure_default_admin
 
 # Configure logging
 logging.basicConfig(
@@ -27,18 +27,24 @@ logger = logging.getLogger(__name__)
 async def lifespan(app: FastAPI):
     """Application lifespan manager."""
     logger.info("Starting Pipeline System API...")
-    
-    # Create database tables
+
+    # Create database tables (creates the new `users` table; existing tables
+    # are left untouched).
     Base.metadata.create_all(bind=engine)
     logger.info("Database initialized")
-    
+
+    # Bootstrap the first admin if no users exist yet.
+    db = SessionLocal()
+    try:
+        ensure_default_admin(db)
+    finally:
+        db.close()
+
     yield
-    
-    # Cleanup
+
     logger.info("Shutting down Pipeline System API...")
 
 
-# Create FastAPI app
 app = FastAPI(
     title="Pipeline System API",
     description="API for managing bioinformatics pipeline jobs",
@@ -46,8 +52,7 @@ app = FastAPI(
     lifespan=lifespan
 )
 
-# Configure CORS - Allow all origins for development
-# IMPORTANT: This is crucial for WebSocket connections from frontend
+# Configure CORS
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],  # In production, specify exact origins
@@ -65,7 +70,6 @@ app.include_router(websocket_router)
 
 @app.get("/")
 async def root():
-    """Root endpoint."""
     return {
         "message": "Pipeline System API",
         "docs": "/docs",
@@ -75,5 +79,4 @@ async def root():
 
 @app.get("/health")
 async def health_check():
-    """Health check endpoint."""
     return {"status": "healthy"}
