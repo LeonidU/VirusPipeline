@@ -106,6 +106,18 @@ export interface PipelineType {
   is_active: boolean;
 }
 
+export interface HostGenome {
+  id: string;
+  name: string;
+  host_index: string;
+  host_fasta: string | null;
+  ready: boolean;
+}
+
+export async function getHostGenomes(): Promise<HostGenome[]> {
+  const response = await axiosInstance.get('/pipeline/host-genomes');
+  return response.data;
+}
 // ============================================================
 // Pipeline Functions
 // ============================================================

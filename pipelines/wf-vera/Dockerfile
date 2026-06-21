@@ -61,6 +61,7 @@ ENV PATH="/root/spades/bin:${PATH}"
 RUN git clone https://github.com/risbm-lmi/wf-vera.git
 COPY nextflow.config /root/wf-vera 
 COPY main.nf wf-vera/modules/local/mmseqs/easytaxonomy/
+COPY vera_2.nf wf-vera/workflows/vera.nf
 COPY create_toy_demo.sh /root/
 COPY prepare_real_reads.sh /root/
 RUN ln -s /usr/bin/python3 /usr/bin/python
