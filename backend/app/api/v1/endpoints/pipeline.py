@@ -5,6 +5,8 @@ Pipeline submission and management endpoints.
 
 import logging
 import json
+import os
+import glob
 import uuid
 from typing import List, Optional
 from io import BytesIO
@@ -194,3 +196,50 @@ async def submit_pipeline(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Internal error: {str(e)}",
         )
+    
+@router.get("/host-genomes")
+async def list_host_genomes(
+    current_user: User = Depends(get_current_user),
+):
+    """
+    List host genomes available for host read removal.
+
+    A genome is a subfolder of settings.HOST_GENOMES_DIR (/host) containing a
+    bowtie2 index (<prefix>.1.bt2 / .1.bt2l) AND a fasta. wf-vera's host step
+    is gated on BOTH host_index and host_fasta, so a genome is only `ready`
+    when a fasta is present alongside the index.
+    """
+    host_root = settings.HOST_GENOMES_DIR
+    fasta_exts = (".fa", ".fasta", ".fna", ".fa.gz", ".fasta.gz", ".fna.gz")
+
+    def find_fasta(index_dir: str, prefix_base: str):
+        # prefer a fasta whose name matches the index prefix
+        for ext in fasta_exts:
+            cand = os.path.join(index_dir, prefix_base + ext)
+            if os.path.isfile(cand):
+                return cand
+        # otherwise the first fasta in the directory
+        for f in sorted(os.listdir(index_dir)):
+            if f.lower().endswith(fasta_exts):
+                return os.path.join(index_dir, f)
+        return None
+
+    found = {}
+    if os.path.isdir(host_root):
+        for pattern in ("**/*.1.bt2", "**/*.1.bt2l"):
+            for path in glob.glob(os.path.join(host_root, pattern), recursive=True):
+                name = os.path.basename(path)
+                if name.endswith((".rev.1.bt2", ".rev.1.bt2l")):
+                    continue  # reverse half of an existing index, not a new one
+                prefix = path[:-7] if path.endswith(".1.bt2l") else path[:-6]
+                index_dir = os.path.dirname(prefix)
+                fasta = find_fasta(index_dir, os.path.basename(prefix))
+                rel = os.path.relpath(prefix, host_root)
+                found[prefix] = {
+                    "id": rel,
+                    "name": rel,
+                    "host_index": index_dir,     # directory of *.bt2 files
+                    "host_fasta": fasta,         # may be None
+                    "ready": fasta is not None,
+                }
+    return sorted(found.values(), key=lambda g: g["name"])

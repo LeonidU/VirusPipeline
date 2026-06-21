@@ -106,7 +106,8 @@ class Settings(BaseSettings):
     # Pipeline Configuration
     DEFAULT_PIPELINE_TIMEOUT: int = 3600  # 1 hour
     MAX_CONCURRENT_JOBS_PER_PIPELINE: int = 5
-    
+    # Host genome removal — bowtie2 indexes mounted read-only at this path
+    HOST_GENOMES_DIR: str = "/host"
     # Security
     SECRET_KEY: str = "Is7F870LqDPin23KUTysGEi13GzGGGrjc1vqIKUxXOMfNMYeeK82tinuc0mUaNZFQ000ItNXB8oabHJ0s786OA=="
     ALGORITHM: str = "HS256"

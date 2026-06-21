@@ -36,6 +36,90 @@ def find_files(base: str, patterns: List[str]) -> List[str]:
         found.extend(glob.glob(os.path.join(base, "**", pat), recursive=True))
     return sorted(set(found))
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Samtools coverage parser (per-contig coverage of assembled contigs by reads)
+# ─────────────────────────────────────────────────────────────────────────────
+def parse_samtools_coverage(path: str) -> List[Dict[str, Any]]:
+    """
+    Parse a `samtools coverage` output file (published under align/).
+    Header: #rname startpos endpos numreads covbases coverage meandepth meanbaseq meanmapq
+    Returns one dict per contig.
+    """
+    contigs: List[Dict[str, Any]] = []
+    try:
+        with open(path) as fh:
+            header: Optional[List[str]] = None
+            for row in csv.reader(fh, delimiter="\t"):
+                if not row:
+                    continue
+                if row[0].startswith("#"):
+                    header = [h.lstrip("#").strip() for h in row]
+                    continue
+                if header is None or len(row) < 9:
+                    continue
+                rec = dict(zip(header, row))
+                name = rec.get("rname", "")
+                # SPAdes contig names encode length: NODE_1_length_6331_cov_8.47
+                m = re.search(r"length_(\d+)", name)
+                try:
+                    fallback_len = int(rec.get("endpos", 0)) - int(rec.get("startpos", 1)) + 1
+                except (TypeError, ValueError):
+                    fallback_len = 0
+                contigs.append({
+                    "contig": name,
+                    "length": int(m.group(1)) if m else fallback_len,
+                    "numreads": int(float(rec.get("numreads", 0) or 0)),
+                    "covbases": int(float(rec.get("covbases", 0) or 0)),
+                    "coverage": float(rec.get("coverage", 0) or 0),    # breadth %
+                    "meandepth": float(rec.get("meandepth", 0) or 0),  # depth ×
+                    "meanbaseq": float(rec.get("meanbaseq", 0) or 0),
+                    "meanmapq": float(rec.get("meanmapq", 0) or 0),
+                })
+    except Exception as e:
+        return [{"parse_error": str(e), "file": path}]
+    return contigs
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Bowtie2 host-removal log parser
+# ─────────────────────────────────────────────────────────────────────────────
+def parse_bowtie2_log(path: str) -> Dict[str, Any]:
+    """
+    Parse a bowtie2 alignment-summary log from the host-removal step.
+    Reads aligning to the host index ARE the host contamination that is
+    discarded; the overall alignment rate is the host fraction.
+    """
+    try:
+        with open(path) as fh:
+            text = fh.read()
+    except Exception as e:
+        return {"parse_error": str(e), "file": path}
+
+    info: Dict[str, Any] = {}
+
+    m = re.search(r"(\d+)\s+reads;\s+of these", text)
+    if m:
+        info["total_read_pairs"] = int(m.group(1))
+
+    m = re.search(r"([\d.]+)%\s+overall alignment rate", text)
+    if m:
+        rate = float(m.group(1))
+        info["host_alignment_rate"] = rate
+        info["retained_rate"] = round(100.0 - rate, 4)
+
+    m = re.search(r"(\d+)\s+\([\d.]+%\)\s+aligned concordantly 0 times", text)
+    if m:
+        info["concordant_none"] = int(m.group(1))
+    m = re.search(r"(\d+)\s+\([\d.]+%\)\s+aligned concordantly exactly 1 time", text)
+    if m:
+        info["concordant_unique"] = int(m.group(1))
+    m = re.search(r"(\d+)\s+\([\d.]+%\)\s+aligned concordantly >1 times", text)
+    if m:
+        info["concordant_multi"] = int(m.group(1))
+
+    return info
+
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Kraken2 report parser
@@ -365,7 +449,23 @@ def main():
         sample = _extract_sample_name(fa)
         assembly_stats[sample] = contig_stats(fa)
     result["assembly"] = assembly_stats
+    # ── Contig coverage (samtools coverage under align/) ─────────────────
+    coverage: Dict[str, List[Dict]] = {}
+    for cov in find_files(nf_out, ["*.txt"]):
+        # align/ only holds samtools-coverage txt; ignore txt elsewhere
+        if os.path.basename(os.path.dirname(cov)).lower() != "align":
+            continue
+        coverage[Path(cov).stem] = parse_samtools_coverage(cov)
+    result["coverage"] = coverage
 
+    # ── Host-genome removal (bowtie2 logs) ───────────────────────────────
+    host_removal: Dict[str, Dict] = {}
+    for log in find_files(nf_out, ["*removal_host*.log"]):
+        base = os.path.basename(log)
+        sample = re.sub(r"_run\d+_removal_host\.bowtie2\.log$", "", base)
+        sample = re.sub(r"_removal_host.*$", "", sample)
+        host_removal[sample] = parse_bowtie2_log(log)
+    result["host_removal"] = host_removal
     # ── MultiQC ──────────────────────────────────────────────────────────
     mqc_files = find_files(nf_out, ["multiqc_general_stats.txt"])
     if mqc_files:

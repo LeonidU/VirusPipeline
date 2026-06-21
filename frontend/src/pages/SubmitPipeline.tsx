@@ -1,9 +1,10 @@
 // frontend/src/pages/SubmitPipeline.tsx
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { FileUploader } from '../components/pipeline/FileUploader';
 import { ParameterInput } from '../components/pipeline/ParameterInput';
 import { ProgressBar } from '../components/monitoring/ProgressBar';
 import api from '../services/api';
+import { getHostGenomes, HostGenome } from '../services/api';
 import { validators } from '../services/validation';
 import { PipelineParameters } from '../types/pipeline';
 import { CheckCircle, AlertTriangle } from 'lucide-react';
@@ -31,7 +32,14 @@ const SubmitPipeline: React.FC<SubmitPipelineProps> = ({ setCurrentPage, setGlob
   const [progress, setProgress] = useState(0);
   const [status, setStatus] = useState<string | null>(null);
   const [errors, setErrors] = useState<string[]>([]);
+  const [hostGenomes, setHostGenomes] = useState<HostGenome[]>([]);
+  const [selectedHost, setSelectedHost] = useState<string>('');
 
+  useEffect(() => {
+    getHostGenomes()
+      .then(setHostGenomes)
+      .catch(() => setHostGenomes([]));
+  }, []);
   // ── Paired-end validation ──────────────────────────────────────────
   const validatePairedFiles = (r1: File | null, r2: File | null): string[] => {
     const errs: string[] = [];
@@ -294,7 +302,41 @@ const SubmitPipeline: React.FC<SubmitPipelineProps> = ({ setCurrentPage, setGlob
                 </div>
               </div>
             )}
-
+			{/* ── Host genome removal (optional) ─────────────────── */}
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-2">
+                Host Genome Removal <span className="text-gray-400 font-normal">(optional)</span>
+              </label>
+              <select
+                value={selectedHost}
+                onChange={(e) => {
+                  const id = e.target.value;
+                  setSelectedHost(id);
+                  const g = hostGenomes.find((h) => h.id === id);
+                  if (g && g.ready) {
+                    handleParameterChange('host_index', g.host_index);
+                    handleParameterChange('host_fasta', g.host_fasta);
+                  } else {
+                    handleParameterChange('host_index', '');
+                    handleParameterChange('host_fasta', '');
+                  }
+                }}
+                disabled={isSubmitting}
+                className="w-full border border-gray-300 rounded px-3 py-2 text-sm focus:outline-none focus:border-green-500 disabled:bg-gray-100"
+              >
+                <option value="">None — skip host removal</option>
+                {hostGenomes.map((h) => (
+                  <option key={h.id} value={h.id} disabled={!h.ready}>
+                    {h.ready ? h.name : `${h.name} (add a FASTA to enable)`}
+                  </option>
+                ))}
+              </select>
+              <p className="text-xs text-gray-500 mt-1">
+                {hostGenomes.length === 0
+                  ? 'No host indexes found. Add bowtie2 indexes to the server\u2019s host/ folder to enable this.'
+                  : 'Reads aligning to the selected host are removed before assembly.'}
+              </p>
+            </div>
             {/* ── Parameters ─────────────────────────────────────── */}
             <ParameterInput
               parameters={parameters}

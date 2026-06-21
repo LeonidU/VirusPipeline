@@ -4,12 +4,14 @@ import { TaxonomicTree } from '../components/monitoring/TaxonomicTree';
 import { KrakenReportTable } from '../components/monitoring/KrakenReportTable';
 import { LcaResultsTable } from '../components/monitoring/LcaResultsTable';
 import { TaxonomySunburst } from '../components/monitoring/TaxonomySunburst';
+import { ContigCoveragePlot, ContigCoverage } from '../components/monitoring/ContigCoveragePlot';
+import { HostRemovalPanel, HostRemovalStats } from '../components/monitoring/HostRemovalPanel';
 import api from '../services/api';
 import {
   Loader2, Download, TreeDeciduous, Table,
   PieChart, FileText, Filter, AlertCircle, Info,
   FolderOpen, Database, RefreshCw, Check, ChevronRight,
-  Trash2,
+  Trash2, Activity, Shield,
 } from 'lucide-react';
 
 
@@ -60,6 +62,8 @@ export interface VeraPipelineResults {
     dominantDomain: string;
     virusesDetected: number;
   };
+  coverage?: Record<string, ContigCoverage[]>;
+  hostRemoval?: Record<string, HostRemovalStats>;
 }
 
 // MinIO Folder Types
@@ -131,6 +135,40 @@ function parseLcaResults(lcaText: string): LcaEntry[] {
   }
 
   return entries;
+}
+
+function parseCoverageFromResults(data: any): Record<string, ContigCoverage[]> | undefined {
+  const cov = data?.coverage;
+  if (!cov || typeof cov !== 'object') return undefined;
+  const out: Record<string, ContigCoverage[]> = {};
+  for (const [sample, rows] of Object.entries(cov) as [string, any[]][]) {
+    if (!Array.isArray(rows)) continue;
+    const clean = rows
+      .filter((c) => c && !c.parse_error && typeof c.length === 'number')
+      .map((c) => ({
+        contig: c.contig ?? '',
+        length: c.length ?? 0,
+        numreads: c.numreads ?? 0,
+        covbases: c.covbases ?? 0,
+        coverage: c.coverage ?? 0,
+        meandepth: c.meandepth ?? 0,
+        meanbaseq: c.meanbaseq ?? 0,
+        meanmapq: c.meanmapq ?? 0,
+      }));
+    if (clean.length) out[sample] = clean;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+function parseHostRemovalFromResults(data: any): Record<string, HostRemovalStats> | undefined {
+  const hr = data?.host_removal;
+  if (!hr || typeof hr !== 'object') return undefined;
+  const out: Record<string, HostRemovalStats> = {};
+  for (const [sample, stats] of Object.entries(hr) as [string, any][]) {
+    if (!stats || stats.parse_error) continue;
+    out[sample] = stats as HostRemovalStats;
+  }
+  return Object.keys(out).length ? out : undefined;
 }
 
 function buildTaxonomyTree(entries: KrakenReportEntry[]): TaxonomyNode {
@@ -700,7 +738,7 @@ const RankFilter: React.FC<RankFilterProps> = ({
 // Main Results Component
 // ============================================================
 
-type TabType = 'tree' | 'sunburst' | 'report' | 'lca';
+type TabType = 'tree' | 'sunburst' | 'report' | 'lca' | 'coverage' | 'host';
 
 const Results: React.FC = () => {
   // State
@@ -751,14 +789,18 @@ const handleFolderSelect = useCallback(async (bucket: string, folder: string) =>
       throw new Error('No valid data found in the selected folder');
     }
     
-    const taxonomyTree = buildTaxonomyTree(krakenReport);
+	const taxonomyTree = buildTaxonomyTree(krakenReport);
     const summary = calculateSummary(krakenReport, lcaResults);
-    
+    const coverage = parseCoverageFromResults(data.results_json);
+    const hostRemoval = parseHostRemovalFromResults(data.results_json);
+
     setResults({
       krakenReport,
       lcaResults,
       taxonomyTree,
-      summary
+      summary,
+      coverage,
+      hostRemoval,
     });
     
     setCurrentFolder({ bucket, folder });
@@ -843,6 +885,8 @@ const handleFolderSelect = useCallback(async (bucket: string, folder: string) =>
     { id: 'sunburst', label: 'Sunburst Chart', icon: <PieChart className="w-4 h-4" /> },
     { id: 'report', label: 'Report Table', icon: <Table className="w-4 h-4" /> },
     { id: 'lca', label: 'LCA Results', icon: <FileText className="w-4 h-4" /> },
+	{ id: 'coverage', label: 'Contig Coverage', icon: <Activity className="w-4 h-4" /> },
+    { id: 'host', label: 'Host Removal', icon: <Shield className="w-4 h-4" /> },
   ];
 
   return (
@@ -959,6 +1003,12 @@ const handleFolderSelect = useCallback(async (bucket: string, folder: string) =>
                 )}
                 {activeTab === 'lca' && (
                   <LcaResultsTable entries={results.lcaResults} />
+                )}
+				{activeTab === 'coverage' && (
+                  <ContigCoveragePlot data={results.coverage ?? {}} />
+                )}
+                {activeTab === 'host' && (
+                  <HostRemovalPanel data={results.hostRemoval ?? {}} />
                 )}
               </div>
             </>

@@ -43,6 +43,9 @@ services:
       # The worker already mounts docker.sock; ensure the shared data
       # directory is accessible to both worker and wf-vera containers.
       - pipeline_data:/tmp/pipeline-data
+      # Host-genome bowtie2 indexes (read-only). Shared with the on-demand
+      # wf-vera container via --volumes-from, so wf-vera sees /host too.
+      - ./host:/host:ro
     depends_on:
       - wf-vera-build
 
@@ -62,6 +65,16 @@ services:
       - pipeline_network
     profiles:
       - init  # only runs when explicitly requested
+
+  # ── Backend override ───────────────────────────────────────────────────────
+  # The API lists available host genomes from the same /host folder so the
+  # submission form can offer them. Mounted at the same path the worker uses,
+  # so the index_prefix the API returns is valid inside wf-vera as-is.
+  backend:
+    volumes:
+      - ./host:/host:ro
+    environment:
+      HOST_GENOMES_DIR: "/host"
 
 volumes:
   pipeline_data:

@@ -65,6 +65,28 @@ SPADES_MODE=$(echo "${PARAMS_JSON}" | python3 -c "import sys,json; p=json.load(s
 CONTIG_LEN_FILTER=$(echo "${PARAMS_JSON}" | python3 -c "import sys,json; p=json.load(sys.stdin); print(p.get('contig_len_filter',200))" 2>/dev/null || echo "200")
 DO_KRAKEN2=$(echo "${PARAMS_JSON}" | python3 -c "import sys,json; p=json.load(sys.stdin); print(str(p.get('do_kraken2',True)).lower())" 2>/dev/null || echo "true")
 
+HOST_INDEX=$(echo "${PARAMS_JSON}" | python3 -c "import sys,json; p=json.load(sys.stdin); print(p.get('host_index','') or '')" 2>/dev/null || echo "")
+HOST_FASTA=$(echo "${PARAMS_JSON}" | python3 -c "import sys,json; p=json.load(sys.stdin); print(p.get('host_fasta','') or '')" 2>/dev/null || echo "")
+
+# Host removal needs BOTH a prebuilt bowtie2 index directory and a host fasta,
+# mirroring wf-vera's `if ( params.host_index && params.host_fasta )` gate.
+# host_index is the directory holding the *.bt2 files (the align module globs
+# it for *.rev.1.bt2); host_fasta is any fasta living in that directory.
+if [[ -n "${HOST_INDEX}" || -n "${HOST_FASTA}" ]]; then
+    if [[ "${HOST_INDEX}" != /host/* || "${HOST_FASTA}" != /host/* ]]; then
+        log "WARNING: host_index/host_fasta must live under /host; skipping host removal"
+        HOST_INDEX=""; HOST_FASTA=""
+    elif ! compgen -G "${HOST_INDEX}/*.1.bt2" > /dev/null && ! compgen -G "${HOST_INDEX}/*.1.bt2l" > /dev/null; then
+        log "WARNING: no bowtie2 index (*.1.bt2) in '${HOST_INDEX}'; skipping host removal"
+        HOST_INDEX=""; HOST_FASTA=""
+    elif [[ ! -f "${HOST_FASTA}" ]]; then
+        log "WARNING: host fasta '${HOST_FASTA}' not found; skipping host removal"
+        HOST_INDEX=""; HOST_FASTA=""
+    else
+        log "Host removal enabled: index dir ${HOST_INDEX}, fasta ${HOST_FASTA}"
+    fi
+fi
+
 mkdir -p "${WORK_DIR}" "${RESULTS_DIR}"
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -153,8 +175,8 @@ kraken2_db: "${KRAKEN2_DB}"
 mmseqs_easy_taxonomy_protein_db: "${MMSEQS_PROT_DB}"
 mmseqs_easy_taxonomy_refseq_viral_db: "${MMSEQS_NUC_DB}"
 
-host_index: ""
-host_fasta: ""
+host_index: "${HOST_INDEX}"
+host_fasta: "${HOST_FASTA}"
 contam_fasta: ""
 
 spades_mode: "${SPADES_MODE}"
