@@ -27,7 +27,10 @@ RUN apt-get update --quiet \
         fastqc \
         pigz \
         libhwy-dev \
+        libhts-dev \
         software-properties-common \
+        autoconf \
+        automake \
     && rm -rf /var/lib/apt/lists/* \
     && apt-get autoremove --yes \
     && apt-get clean
@@ -65,6 +68,7 @@ COPY vera_2.nf wf-vera/workflows/vera.nf
 COPY create_toy_demo.sh /root/
 COPY prepare_real_reads.sh /root/
 RUN ln -s /usr/bin/python3 /usr/bin/python
+RUN git clone https://github.com/andersen-lab/ivar.git && cd ivar && ./autogen.sh && ./configure && make && make install
 
 # ── VirusPipeline integration ────────────────────────────────────────────────
 # Entrypoint script: receives FASTQ from /input/, runs Nextflow, writes to /output/
@@ -75,7 +79,7 @@ RUN chmod +x /root/wf_vera_entrypoint.sh
 COPY parse_vera_results.py /root/parse_vera_results.py
 
 # Standard mount points for VirusPipeline
-RUN mkdir -p /output/ /input/ /dbs/
+RUN mkdir -p /output/ /input/ /db/
 
 # Default: interactive shell.  VirusPipeline overrides with:
 #   bash /root/wf_vera_entrypoint.sh

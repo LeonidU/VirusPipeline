@@ -3,7 +3,7 @@ set -euo pipefail
 
 # =============================================================================
 # wf_vera_entrypoint.sh
-# Entrypoint for wf-vera Docker container, called by VirusPipeline worker.
+# Entrypoint for wf-vera Docker container, called by Pandora worker.
 #
 # Contract:
 #   The executor passes paths via environment variables:
@@ -12,7 +12,7 @@ set -euo pipefail
 #     DBS_DIR         – pre-built databases directory (optional)
 #     PARAMETERS_FILE – JSON file with pipeline params (optional)
 #
-#   Other environment variables (set by VirusPipeline):
+#   Other environment variables (set by Pandora):
 #     JOB_ID          – unique job identifier
 #     THREADS         – CPU threads to use (default: 4)
 #     SKIP_DB_BUILD   – if "true", expect databases already in DBS_DIR
@@ -26,7 +26,8 @@ set -euo pipefail
 
 JOB_ID="${JOB_ID:-unknown}"
 THREADS="${THREADS:-4}"
-SKIP_DB_BUILD="${SKIP_DB_BUILD:-false}"
+SKIP_DB_BUILD="true"
+#"${SKIP_DB_BUILD:-false}"
 WORK_DIR="/root/work_${JOB_ID}"
 NF_DIR="/root/wf-vera"
 
@@ -34,7 +35,8 @@ NF_DIR="/root/wf-vera"
 # or default to the standard mount points (for -v bind-mount mode)
 INPUT_DIR="${INPUT_DIR:-/input}"
 RESULTS_DIR="${OUTPUT_DIR:-/output}"
-DBS_DIR_PATH="${DBS_DIR:-/dbs}"
+DBS_DIR_PATH="/db"
+#"${DBS_DIR:-/db/}"
 
 log() { echo "[wf-vera][$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
 
@@ -109,11 +111,15 @@ log "Found ${#FASTQ_R1[@]} R1 file(s)"
 # ─────────────────────────────────────────────────────────────────────────────
 # 2. Database setup
 # ─────────────────────────────────────────────────────────────────────────────
-if [[ "${SKIP_DB_BUILD}" == "true" ]] && [[ -d "${DBS_DIR_PATH}/kraken2_db" ]] && [[ -d "${DBS_DIR_PATH}/mmseqs_protein_db" ]] && [[ -d "${DBS_DIR_PATH}/mmseqs_nucleotide_db" ]]; then
+log "${DBS_DIR_PATH}/kraken2/viral"
+log "${DBS_DIR_PATH}/mmseqs/uniref90"
+log "${DBS_DIR_PATH}/mmseqs/refseq_viral"
+
+if [[ "${SKIP_DB_BUILD}" == "true" ]] && [[ -d "${DBS_DIR_PATH}/kraken2/viral" ]] && [[ -d "${DBS_DIR_PATH}/mmseqs/uniref90" ]] && [[ -d "${DBS_DIR_PATH}/mmseqs/refseq_viral" ]]; then
     log "Using pre-built databases from ${DBS_DIR_PATH}"
-    KRAKEN2_DB="${DBS_DIR_PATH}/kraken2_db"
-    MMSEQS_PROT_DB="${DBS_DIR_PATH}/mmseqs_protein_db"
-    MMSEQS_NUC_DB="${DBS_DIR_PATH}/mmseqs_nucleotide_db"
+    KRAKEN2_DB="${DBS_DIR_PATH}/kraken2/viral"
+    MMSEQS_PROT_DB="${DBS_DIR_PATH}/mmseqs/uniref90"
+    MMSEQS_NUC_DB="${DBS_DIR_PATH}/mmseqs/refseq_viral"
 else
     log "Building toy databases via create_toy_demo.sh …"
     DEMO_DIR="${WORK_DIR}/vera_demo"
@@ -178,7 +184,8 @@ mmseqs_easy_taxonomy_refseq_viral_db: "${MMSEQS_NUC_DB}"
 host_index: "${HOST_INDEX}"
 host_fasta: "${HOST_FASTA}"
 contam_fasta: ""
-
+max_cpus: 6
+max_memory: "16.GB"
 spades_mode: "${SPADES_MODE}"
 contig_len_filter: ${CONTIG_LEN_FILTER}
 min_orf_len: 30
