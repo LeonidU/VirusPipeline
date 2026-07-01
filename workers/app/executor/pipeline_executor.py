@@ -171,7 +171,7 @@ class PipelineExecutor:
                     dbs_dir = ext_db
 
             # Thread count
-            threads = str(params.get("threads", 4))
+            threads = str(params.get("threads", 8))
 
             # Parameters JSON for the entrypoint — write to file instead
             # of passing via -e, because JSON braces/quotes break Docker CLI
@@ -214,7 +214,8 @@ class PipelineExecutor:
             # paths as environment variables.
             worker_container_id = self._get_own_container_id()
             self._log(logs, f"Worker container ID: {worker_container_id}")
-
+            # clear any stale container from a previous delivery/timeout before launching
+            subprocess.run(["docker", "rm", "-f", f"wf-vera-{job_id}"], capture_output=True)
             docker_cmd = [
                 "docker", "run",
                 "--rm",
@@ -230,8 +231,8 @@ class PipelineExecutor:
                 "-e", f"SKIP_DB_BUILD={skip_db_build}",
                 "-e", f"PARAMETERS_FILE={params_file}",
                 # Resource limits
-                "--memory", params.get("max_memory", "16g"),
-                "--cpus", str(params.get("max_cpus", 4)),
+                "--memory", params.get("max_memory", "22g"),
+                "--cpus", str(params.get("max_cpus", 8)),
                 # Apptainer/Singularity inside Docker needs privileges
                 "--privileged",
                 # Network
@@ -395,8 +396,8 @@ class PipelineExecutor:
                 "--name", f"pipeline-{job_id}",
                 "-v", f"{work_dir}:/data",
                 "--network", settings.docker_network,
-                "--memory", "4g",
-                "--cpus", "2",
+                "--memory", "22g",
+                "--cpus", "8",
                 image,
                 "/data/input.json",
             ]

@@ -65,10 +65,12 @@ RUN git clone https://github.com/risbm-lmi/wf-vera.git
 COPY nextflow.config /root/wf-vera 
 COPY main.nf wf-vera/modules/local/mmseqs/easytaxonomy/
 COPY vera_2.nf wf-vera/workflows/vera.nf
+COPY main_3.nf /root/wf-vera/modules/local/mmseqs/easytaxonomy/main.nf
 COPY create_toy_demo.sh /root/
 COPY prepare_real_reads.sh /root/
 RUN ln -s /usr/bin/python3 /usr/bin/python
-RUN git clone https://github.com/andersen-lab/ivar.git && cd ivar && ./autogen.sh && ./configure && make && make install
+RUN git clone https://github.com/CSB5/lofreq && cd lofreq && ./bootstrap && ./configure && make && make install
+
 
 # ── VirusPipeline integration ────────────────────────────────────────────────
 # Entrypoint script: receives FASTQ from /input/, runs Nextflow, writes to /output/

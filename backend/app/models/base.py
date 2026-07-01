@@ -24,7 +24,7 @@ class Pipeline(Base):
     # Configuration
     default_config = Column(JSON)
     parameter_schema = Column(JSON)  # JSON Schema for validation
-    max_execution_time = Column(Integer, default=3600)  # seconds
+    max_execution_time = Column(Integer, default=7200)  # seconds
     
     # Queue configuration
     queue_name = Column(String(100), default="default")
