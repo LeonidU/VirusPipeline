@@ -30,7 +30,7 @@ def upgrade() -> None:
         sa.Column('version', sa.String(50), nullable=False),
         sa.Column('default_config', sa.JSON(), nullable=True),
         sa.Column('parameter_schema', sa.JSON(), nullable=True),
-        sa.Column('max_execution_time', sa.Integer(), default=3600),
+        sa.Column('max_execution_time', sa.Integer(), default=7200),
         sa.Column('queue_name', sa.String(100), default='default'),
         sa.Column('priority', sa.Integer(), default=2),
         sa.Column('max_concurrent_jobs', sa.Integer(), default=1),

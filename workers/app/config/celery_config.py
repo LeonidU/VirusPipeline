@@ -19,7 +19,7 @@ class CeleryConfig:
     result_serializer = 'json'
     timezone = 'UTC'
     enable_utc = True
-    
+    broker_transport_options = {"visibility_timeout": 43200}  # 12 h, must exceed task_time_limit
     # Worker settings
     worker_prefetch_multiplier = 1
     worker_max_tasks_per_child = 100
@@ -27,8 +27,8 @@ class CeleryConfig:
     task_track_started = True
     
     # Time limits
-    task_time_limit = 3600  # 1 hour
-    task_soft_time_limit = 3300  # 55 minutes
+    task_time_limit = 7200  # 2 hour
+    task_soft_time_limit = 7200
     
     # Result backend settings
     result_expires = 86400  # 24 hours

@@ -40,7 +40,7 @@ class PipelineResponse(BaseModel):
     version: str
     queue_name: str = "default"
     max_concurrent_jobs: int = 1
-    max_execution_time: int = 3600
+    max_execution_time: int = 7200
     is_active: bool = True
     default_config: Optional[Dict[str, Any]] = None
     parameter_schema: Optional[Dict[str, Any]] = None

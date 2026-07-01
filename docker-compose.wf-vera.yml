@@ -35,9 +35,9 @@ services:
       # Existing vars are inherited from the base docker-compose.yml
       # Add wf-vera specific config:
       WF_VERA_IMAGE: "wf-vera:latest"
-      WF_VERA_DEFAULT_THREADS: "4"
-      WF_VERA_DEFAULT_MEMORY: "16g"
-      WF_VERA_DEFAULT_CPUS: "4"
+      WF_VERA_DEFAULT_THREADS: "8"
+      WF_VERA_DEFAULT_MEMORY: "12g"
+      WF_VERA_DEFAULT_CPUS: "8"
       DOCKER_NETWORK: "pipeline_network"
     volumes:
       # The worker already mounts docker.sock; ensure the shared data
@@ -46,6 +46,7 @@ services:
       # Host-genome bowtie2 indexes (read-only). Shared with the on-demand
       # wf-vera container via --volumes-from, so wf-vera sees /host too.
       - ./host:/host:ro
+      - ./db:/db:ro
     depends_on:
       - wf-vera-build
 
@@ -55,16 +56,16 @@ services:
   #
   #   docker-compose -f docker-compose.yml -f docker-compose.wf-vera.yml \
   #       run --rm wf-vera-init-dbs
-  wf-vera-init-dbs:
-    image: wf-vera:latest
-    container_name: wf-vera-init-dbs
-    entrypoint: ["bash", "/root/create_toy_demo.sh", "/dbs/vera_demo"]
-    volumes:
-      - wf_vera_dbs:/dbs
-    networks:
-      - pipeline_network
-    profiles:
-      - init  # only runs when explicitly requested
+  #wf-vera-init-dbs:
+  #  image: wf-vera:latest
+  #  container_name: wf-vera-init-dbs
+  #  entrypoint: ["bash", "/root/create_toy_demo.sh", "/dbs/vera_demo"]
+  #  volumes:
+  #    - wf_vera_dbs:/dbs
+  #  networks:
+  #    - pipeline_network
+  #  profiles:
+  #    - init  # only runs when explicitly requested
 
   # ── Backend override ───────────────────────────────────────────────────────
   # The API lists available host genomes from the same /host folder so the
@@ -73,14 +74,17 @@ services:
   backend:
     volumes:
       - ./host:/host:ro
+      - ./db:/db:ro
     environment:
       HOST_GENOMES_DIR: "/host"
+      DBS_DIR: "/db"
+
 
 volumes:
   pipeline_data:
     driver: local
-  wf_vera_dbs:
-    driver: local
+#  wf_vera_dbs:
+#    driver: local
 
 networks:
   pipeline_network:

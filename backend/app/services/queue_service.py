@@ -33,8 +33,8 @@ class QueueService:
             timezone='UTC',
             enable_utc=True,
             task_track_started=True,
-            task_time_limit=3600,  # 1 hour hard limit
-            task_soft_time_limit=3300,  # 55 minutes soft limit
+            task_time_limit=7200,  # 1 hour hard limit
+            task_soft_time_limit=7200,  # 55 minutes soft limit
             task_acks_late=True,
             worker_prefetch_multiplier=1,
             worker_max_tasks_per_child=100,
@@ -69,7 +69,7 @@ class QueueService:
                 },
                 'cleanup-old-jobs': {
                     'task': 'workers.tasks.cleanup_task.cleanup_old_jobs',
-                    'schedule': 3600.0,  # Run every hour
+                    'schedule': 7200.0,  # Run every hour
                 },
                 'health-check': {
                     'task': 'workers.tasks.monitoring_task.health_check',
