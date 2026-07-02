@@ -61,11 +61,12 @@ RUN python3 -m pip install pandas numpy pyyaml multiqc
 WORKDIR /root/
 RUN git clone https://github.com/ablab/spades.git && cd spades/ && bash spades_compile.sh
 ENV PATH="/root/spades/bin:${PATH}"
-RUN git clone https://github.com/risbm-lmi/wf-vera.git
-COPY nextflow.config /root/wf-vera 
-COPY main.nf wf-vera/modules/local/mmseqs/easytaxonomy/
-COPY vera_2.nf wf-vera/workflows/vera.nf
-COPY main_3.nf /root/wf-vera/modules/local/mmseqs/easytaxonomy/main.nf
+#RUN git clone https://github.com/risbm-lmi/wf-vera.git
+RUN git clone https://github.com/LeonidU/wf-vera.git
+#COPY nextflow.config /root/wf-vera 
+#COPY main.nf wf-vera/modules/local/mmseqs/easytaxonomy/
+#COPY vera_2.nf wf-vera/workflows/vera.nf
+#COPY main_3.nf /root/wf-vera/modules/local/mmseqs/easytaxonomy/main.nf
 COPY create_toy_demo.sh /root/
 COPY prepare_real_reads.sh /root/
 RUN ln -s /usr/bin/python3 /usr/bin/python
