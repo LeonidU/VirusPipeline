@@ -1,7 +1,14 @@
 # workers/app/utils/storage_client.py
-"""MinIO storage client for file operations."""
+"""S3-compatible storage client (SeaweedFS) for pipeline data.
+
+No network calls happen at import time: the client is created lazily on
+first use via ``get_storage_client()``, and the bucket is ensured lazily on
+the first operation that needs it.  This keeps ``import app.utils`` safe in
+processes that never touch storage (celery beat, flower, CLI helpers).
+"""
 
 import os
+from datetime import timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -12,37 +19,61 @@ from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "minio:9000")
-MINIO_ACCESS_KEY = os.getenv("MINIO_ACCESS_KEY", "")
-MINIO_SECRET_KEY = os.getenv("MINIO_SECRET_KEY", "")
-MINIO_BUCKET = os.getenv("MINIO_BUCKET", "pipeline-data")
-MINIO_SECURE = os.getenv("MINIO_SECURE", "false").lower() == "true"
+# Env names kept as MINIO_* for now to avoid touching compose/backend in the
+# same commit as the SeaweedFS migration.  Rename to S3_* in a follow-up.
+S3_ENDPOINT = os.getenv("MINIO_ENDPOINT", "seaweedfs:8333")
+S3_ACCESS_KEY = os.getenv("MINIO_ACCESS_KEY", "")
+S3_SECRET_KEY = os.getenv("MINIO_SECRET_KEY", "")
+S3_BUCKET = os.getenv("MINIO_BUCKET", "pipeline-data")
+S3_SECURE = os.getenv("MINIO_SECURE", "false").lower() == "true"
 
 
 class StorageClient:
-    """MinIO storage client for pipeline data."""
-    
-    def __init__(self):
+    """Thin wrapper over the S3 API for a single pipeline bucket."""
+
+    def __init__(
+        self,
+        endpoint: str = S3_ENDPOINT,
+        access_key: str = S3_ACCESS_KEY,
+        secret_key: str = S3_SECRET_KEY,
+        bucket: str = S3_BUCKET,
+        secure: bool = S3_SECURE,
+    ):
+        if not access_key or not secret_key:
+            logger.warning(
+                "S3 credentials are empty — check MINIO_ACCESS_KEY/MINIO_SECRET_KEY"
+            )
+        # Minio() constructor does not open a connection; safe to build here.
         self.client = Minio(
-            MINIO_ENDPOINT,
-            access_key=MINIO_ACCESS_KEY,
-            secret_key=MINIO_SECRET_KEY,
-            secure=MINIO_SECURE,
+            endpoint,
+            access_key=access_key,
+            secret_key=secret_key,
+            secure=secure,
         )
-        self.bucket = MINIO_BUCKET
-        self._ensure_bucket()
-    
-    def _ensure_bucket(self):
-        """Ensure the bucket exists."""
+        self.bucket = bucket
+        self._bucket_ready = False
+
+    # ------------------------------------------------------------------
+    # Bucket lifecycle
+    # ------------------------------------------------------------------
+    def ensure_bucket(self) -> None:
+        """Create the bucket if it does not exist. Idempotent, raises on failure."""
+        if self._bucket_ready:
+            return
         try:
             if not self.client.bucket_exists(self.bucket):
                 self.client.make_bucket(self.bucket)
                 logger.info(f"Created bucket: {self.bucket}")
-        except S3Error as e:
-            logger.error(f"Failed to create bucket: {e}")
-    
+            self._bucket_ready = True
+        except Exception as e:  # S3Error, urllib3 connection errors, etc.
+            logger.error(f"Cannot ensure bucket {self.bucket} at {S3_ENDPOINT}: {e}")
+            raise
+
+    # ------------------------------------------------------------------
+    # Object operations
+    # ------------------------------------------------------------------
     def upload_file(self, local_path: str, object_name: str) -> str:
-        """Upload a file to MinIO."""
+        self.ensure_bucket()
         try:
             self.client.fput_object(self.bucket, object_name, local_path)
             logger.info(f"Uploaded {local_path} to {object_name}")
@@ -50,22 +81,19 @@ class StorageClient:
         except S3Error as e:
             logger.error(f"Failed to upload file: {e}")
             raise
-    
+
     def download_file(self, object_name: str, local_path: str) -> str:
-        """Download a file from MinIO."""
+        self.ensure_bucket()
         try:
-            # Ensure directory exists
             Path(local_path).parent.mkdir(parents=True, exist_ok=True)
-            
             self.client.fget_object(self.bucket, object_name, local_path)
             logger.info(f"Downloaded {object_name} to {local_path}")
             return local_path
         except S3Error as e:
             logger.error(f"Failed to download file: {e}")
             raise
-    
+
     def delete_file(self, object_name: str) -> bool:
-        """Delete a file from MinIO."""
         try:
             self.client.remove_object(self.bucket, object_name)
             logger.info(f"Deleted {object_name}")
@@ -73,24 +101,20 @@ class StorageClient:
         except S3Error as e:
             logger.error(f"Failed to delete file: {e}")
             return False
-    
+
     def get_presigned_url(self, object_name: str, expires_hours: int = 24) -> str:
-        """Get a presigned URL for downloading a file."""
-        from datetime import timedelta
-        
         try:
-            url = self.client.presigned_get_object(
+            return self.client.presigned_get_object(
                 self.bucket,
                 object_name,
                 expires=timedelta(hours=expires_hours),
             )
-            return url
         except S3Error as e:
             logger.error(f"Failed to generate presigned URL: {e}")
             raise
-    
+
     def list_objects(self, prefix: Optional[str] = None) -> list:
-        """List objects in the bucket."""
+        self.ensure_bucket()
         try:
             objects = self.client.list_objects(self.bucket, prefix=prefix, recursive=True)
             return [obj.object_name for obj in objects]
@@ -99,5 +123,15 @@ class StorageClient:
             raise
 
 
-# Export client instance
-storage_client = StorageClient()
+# ----------------------------------------------------------------------
+# Lazy singleton
+# ----------------------------------------------------------------------
+_storage_client: Optional[StorageClient] = None
+
+
+def get_storage_client() -> StorageClient:
+    """Return the process-wide StorageClient, creating it on first call."""
+    global _storage_client
+    if _storage_client is None:
+        _storage_client = StorageClient()
+    return _storage_client

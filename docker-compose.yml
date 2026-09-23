@@ -6,11 +6,11 @@ services:
     image: postgres:14-alpine
     container_name: pipeline_postgres
     environment:
-      POSTGRES_USER: pipeline_user
-      POSTGRES_PASSWORD: f5wjZ6hNLUWmeDVE
-      POSTGRES_DB: pipeline_db
-      MINIO_ACCESS_KEY: sexy_minioadmin
-      MINIO_SECRET_KEY: y4YWJXuXW84Wx
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY}
     volumes:
       - postgres_data:/var/lib/postgresql/data
     ports:
@@ -18,10 +18,35 @@ services:
     networks:
       - pipeline_network
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U pipeline_user -d pipeline_db"]
+      test: ["CMD-SHELL", "pg_isready -U pipeline_user -d ${POSTGRES_DB}"]
       interval: 10s
       timeout: 5s
       retries: 5
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:3.99
+    container_name: pipeline_seaweedfs
+    command: >
+      server -ip=seaweedfs -ip.bind=0.0.0.0 -dir=/data
+      -master.volumeSizeLimitMB=30000
+      -volume.max=0
+      -filer -s3 -s3.port=8333
+      -s3.config=/etc/seaweedfs/s3.json
+    volumes:
+      - seaweedfs_data:/data
+      - ./deployment/seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro
+    ports:
+      - "8333:8333"   # S3 API
+      - "8888:8888"   # filer UI — браузер по файлам, замена MinIO Console
+      - "9333:9333"   # master UI/status
+    networks:
+      - pipeline_network
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z localhost 8333"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
 
   redis:
     image: redis:7-alpine
@@ -38,27 +63,6 @@ services:
       timeout: 5s
       retries: 5
 
-  minio:
-    image: minio/minio:latest
-    container_name: pipeline_minio
-    command: server /data --console-address ":9001"
-    environment:
-      MINIO_ROOT_USER: sexy_minioadmin
-      MINIO_ROOT_PASSWORD: y4YWJXuXW84Wx
-      MINIO_ACCESS_KEY: sexy_minioadmin
-      MINIO_SECRET_KEY: y4YWJXuXW84Wx
-    volumes:
-      - minio_data:/data
-    ports:
-      - "9000:9000"
-      - "9001:9001"
-    networks:
-      - pipeline_network
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
-      interval: 30s
-      timeout: 20s
-      retries: 3
 
   backend:
     build:
@@ -66,27 +70,31 @@ services:
       dockerfile: Dockerfile
     container_name: pipeline_backend
     environment:
-      DATABASE_URL: postgresql://pipeline_user:f5wjZ6hNLUWmeDVE@postgres:5432/pipeline_db
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
       CELERY_BROKER_URL: redis://redis:6379/0
       CELERY_RESULT_BACKEND: redis://redis:6379/1
-      MINIO_ENDPOINT: minio:9000
-      MINIO_ACCESS_KEY: sexy_minioadmin
-      MINIO_SECRET_KEY: y4YWJXuXW84Wx
-      JWT_SECRET_KEY: FpTLsJxbvh01kF0Pf3T1wvNheXW2NZQgi30OC5iCA61
-      ADMIN_USERNAME: admin
-      ADMIN_PASSWORD: JAETO36Phe1BcLR163BFPwk2TZDDpn1s
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY}
+      ADMIN_USERNAME: ${ADMIN_USERNAME}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
       ADMIN_EMAIL: you@example.org
+      MINIO_ENDPOINT: seaweedfs:8333
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY}
     volumes:
       - ./backend:/app
     ports:
       - "8000:8000"
     depends_on:
-      - postgres
-      - redis
-      - minio
+      seaweedfs:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     networks:
       - pipeline_network
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
 
   workers:
     build:
@@ -94,22 +102,24 @@ services:
       dockerfile: Dockerfile
     container_name: pipeline_worker
     environment:
-      DATABASE_URL: postgresql://pipeline_user:f5wjZ6hNLUWmeDVE@postgres:5432/pipeline_db
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
       CELERY_BROKER_URL: redis://redis:6379/0
       CELERY_RESULT_BACKEND: redis://redis:6379/1
-      MINIO_ENDPOINT: minio:9000
-      MINIO_ACCESS_KEY: sexy_minioadmin
-      MINIO_SECRET_KEY: y4YWJXuXW84Wx
-
+      MINIO_ENDPOINT: seaweedfs:8333
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY}
     user: "0:0"
     volumes:
       - ./workers:/app
       - ./pipelines:/pipelines
       - /var/run/docker.sock:/var/run/docker.sock  # Access Docker
     depends_on:
-      - postgres
-      - redis
-      - minio
+      seaweedfs:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     networks:
       - pipeline_network
     command: celery -A app.celery_app worker --loglevel=info --queues=default,pipeline,data_processing,ml_heavy,etl
@@ -120,12 +130,12 @@ services:
       dockerfile: Dockerfile
     container_name: pipeline_beat
     environment:
-      DATABASE_URL: postgresql://pipeline_user:f5wjZ6hNLUWmeDVE@postgres:5432/pipeline_db
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
       CELERY_BROKER_URL: redis://redis:6379/0
       CELERY_RESULT_BACKEND: redis://redis:6379/1
-      MINIO_ACCESS_KEY: sexy_minioadmin
-      MINIO_SECRET_KEY: y4YWJXuXW84Wx
-
+      MINIO_ENDPOINT: seaweedfs:8333
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY}
     volumes:
       - ./workers:/app
     depends_on:
@@ -168,5 +178,4 @@ networks:
 volumes:
   postgres_data:
   redis_data:
-  minio_data:
-
+  seaweedfs_data:

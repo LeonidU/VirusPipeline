@@ -1,0 +1,11 @@
+{
+  "identities": [
+    {
+      "name": "pipeline",
+      "credentials": [
+        { "accessKey": "sexy_minioadmin", "secretKey": "1kbj3BtjB8152Nm1hnsXz" }
+      ],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    }
+  ]
+}
