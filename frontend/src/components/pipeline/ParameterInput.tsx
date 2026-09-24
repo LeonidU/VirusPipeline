@@ -1,6 +1,7 @@
 // frontend/src/components/pipeline/ParameterInput.tsx
 import React from 'react';
 import { PipelineParameters } from '../../types/pipeline';
+import { useI18n } from '../../i18n';
 
 interface ParameterInputProps {
   parameters: PipelineParameters;
@@ -8,19 +9,24 @@ interface ParameterInputProps {
   disabled?: boolean;
 }
 
+const inputClass =
+  'w-full border border-gray-300 rounded px-3 py-2 focus:outline-none focus:border-green-500';
+const labelClass = 'block text-sm font-medium text-gray-700 mb-1';
+const helpClass = 'text-xs text-gray-500 mt-1';
+
 export const ParameterInput: React.FC<ParameterInputProps> = ({
   parameters,
   onChange,
-  disabled = false
+  disabled = false,
 }) => {
+  const { t } = useI18n();
+
   return (
     <div className="bg-gray-50 rounded-lg p-4">
-      <h3 className="font-medium text-gray-900 mb-3">Pipeline Parameters</h3>
+      <h3 className="font-medium text-gray-900 mb-3">{t('params.title')}</h3>
       <div className="space-y-3">
         <div>
-          <label className="block text-sm font-medium text-gray-700 mb-1">
-            Quality Score Threshold
-          </label>
+          <label className={labelClass}>{t('params.quality.label')}</label>
           <input
             type="number"
             value={parameters.qualityThreshold || 30}
@@ -28,17 +34,13 @@ export const ParameterInput: React.FC<ParameterInputProps> = ({
             min="0"
             max="100"
             disabled={disabled}
-            className="w-full border border-gray-300 rounded px-3 py-2 focus:outline-none focus:border-green-500"
+            className={inputClass}
           />
-          <p className="text-xs text-gray-500 mt-1">
-            Minimum quality score for sequence reads (0-100)
-          </p>
+          <p className={helpClass}>{t('params.quality.help')}</p>
         </div>
 
         <div>
-          <label className="block text-sm font-medium text-gray-700 mb-1">
-            Minimum Coverage
-          </label>
+          <label className={labelClass}>{t('params.coverage.label')}</label>
           <input
             type="number"
             value={parameters.minimumCoverage || 80}
@@ -46,45 +48,37 @@ export const ParameterInput: React.FC<ParameterInputProps> = ({
             min="0"
             max="100"
             disabled={disabled}
-            className="w-full border border-gray-300 rounded px-3 py-2 focus:outline-none focus:border-green-500"
+            className={inputClass}
           />
-          <p className="text-xs text-gray-500 mt-1">
-            Minimum genome coverage percentage required
-          </p>
+          <p className={helpClass}>{t('params.coverage.help')}</p>
         </div>
 
         <div>
-          <label className="block text-sm font-medium text-gray-700 mb-1">
-            Analysis Type
-          </label>
+          <label className={labelClass}>{t('params.analysis.label')}</label>
           <select
             value={parameters.analysisType || 'full'}
             onChange={(e) => onChange('analysisType', e.target.value)}
             disabled={disabled}
-            className="w-full border border-gray-300 rounded px-3 py-2 focus:outline-none focus:border-green-500"
+            className={inputClass}
           >
-            <option value="full">Full Analysis</option>
-            <option value="quick">Quick Scan</option>
-            <option value="deep">Deep Sequencing</option>
+            <option value="full">{t('params.analysis.full')}</option>
+            <option value="quick">{t('params.analysis.quick')}</option>
+            <option value="deep">{t('params.analysis.deep')}</option>
           </select>
-          <p className="text-xs text-gray-500 mt-1">
-            Choose the depth of analysis to perform
-          </p>
+          <p className={helpClass}>{t('params.analysis.help')}</p>
         </div>
 
         <div>
-          <label className="block text-sm font-medium text-gray-700 mb-1">
-            Reference Database
-          </label>
+          <label className={labelClass}>{t('params.db.label')}</label>
           <select
             value={parameters.referenceDatabase || 'ncbi'}
             onChange={(e) => onChange('referenceDatabase', e.target.value)}
             disabled={disabled}
-            className="w-full border border-gray-300 rounded px-3 py-2 focus:outline-none focus:border-green-500"
+            className={inputClass}
           >
-            <option value="ncbi">NCBI Virus Database</option>
-            <option value="vipr">ViPR Database</option>
-            <option value="custom">Custom Database</option>
+            <option value="ncbi">{t('params.db.ncbi')}</option>
+            <option value="vipr">{t('params.db.vipr')}</option>
+            <option value="custom">{t('params.db.custom')}</option>
           </select>
         </div>
 
@@ -97,9 +91,7 @@ export const ParameterInput: React.FC<ParameterInputProps> = ({
               disabled={disabled}
               className="rounded border-gray-300 text-green-600 focus:ring-green-500"
             />
-            <span className="text-sm font-medium text-gray-700">
-              Generate Phylogenetic Tree
-            </span>
+            <span className="text-sm font-medium text-gray-700">{t('params.phylo')}</span>
           </label>
         </div>
       </div>
