@@ -2,6 +2,8 @@
 import React, { useState } from 'react';
 import { LogIn, UserPlus, Loader2, AlertCircle, CheckCircle2 } from 'lucide-react';
 import { authService, User } from '../services/auth';
+import { LanguageSwitcher } from '../components/common/LanguageSwitcher';
+import { useI18n } from '../i18n';
 
 interface AuthProps {
   onAuthed: (user: User) => void;
@@ -9,10 +11,14 @@ interface AuthProps {
 
 type Mode = 'login' | 'register';
 
+const MIN_PASSWORD_LENGTH = 8;
+
 const inputClass =
   'w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-green-500';
 
 const Auth: React.FC<AuthProps> = ({ onAuthed }) => {
+  const { t } = useI18n();
+
   const [mode, setMode] = useState<Mode>('login');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -41,7 +47,7 @@ const Auth: React.FC<AuthProps> = ({ onAuthed }) => {
   const handleLogin = async () => {
     reset();
     if (!username || !password) {
-      setError('Enter your username and password.');
+      setError(t('auth.errMissingCredentials'));
       return;
     }
     setLoading(true);
@@ -49,7 +55,8 @@ const Auth: React.FC<AuthProps> = ({ onAuthed }) => {
       const user = await authService.login(username, password);
       onAuthed(user);
     } catch (e: any) {
-      setError(e.message || 'Login failed');
+      // Backend `detail` messages are passed through as-is (English).
+      setError(e.message || t('auth.errLoginFailed'));
     } finally {
       setLoading(false);
     }
@@ -58,11 +65,11 @@ const Auth: React.FC<AuthProps> = ({ onAuthed }) => {
   const handleRegister = async () => {
     reset();
     if (!username || !email || !firstName || !lastName || !affiliation || !password) {
-      setError('All fields are required.');
+      setError(t('auth.errAllFieldsRequired'));
       return;
     }
-    if (password.length < 8) {
-      setError('Password must be at least 8 characters.');
+    if (password.length < MIN_PASSWORD_LENGTH) {
+      setError(t('auth.errPasswordLength', { min: MIN_PASSWORD_LENGTH }));
       return;
     }
     setLoading(true);
@@ -79,7 +86,7 @@ const Auth: React.FC<AuthProps> = ({ onAuthed }) => {
       setMode('login');
       setPassword('');
     } catch (e: any) {
-      setError(e.message || 'Registration failed');
+      setError(e.message || t('auth.errRegisterFailed'));
     } finally {
       setLoading(false);
     }
@@ -92,12 +99,17 @@ const Auth: React.FC<AuthProps> = ({ onAuthed }) => {
   };
 
   return (
-    <div className="min-h-screen bg-gradient-to-br from-green-50 to-green-100 flex items-center justify-center px-4">
+    <div className="relative min-h-screen bg-gradient-to-br from-green-50 to-green-100 flex items-center justify-center px-4">
+      {/* Language toggle — top-right, same position as in the account bar */}
+      <div className="absolute top-3 right-4">
+        <LanguageSwitcher />
+      </div>
+
       <div className="w-full max-w-md bg-white rounded-lg shadow-lg p-8">
         <div className="text-center mb-6">
-          <h1 className="text-2xl font-bold text-gray-900">VirusPipeline</h1>
+          <h1 className="text-2xl font-bold text-gray-900">{t('auth.brand')}</h1>
           <p className="text-gray-600 mt-1">
-            {mode === 'login' ? 'Sign in to your account' : 'Create an account'}
+            {mode === 'login' ? t('auth.signInSubtitle') : t('auth.registerSubtitle')}
           </p>
         </div>
 
@@ -110,7 +122,7 @@ const Auth: React.FC<AuthProps> = ({ onAuthed }) => {
             }`}
           >
             <LogIn className="w-4 h-4" />
-            <span>Log In</span>
+            <span>{t('auth.tabLogin')}</span>
           </button>
           <button
             onClick={() => switchMode('register')}
@@ -119,7 +131,7 @@ const Auth: React.FC<AuthProps> = ({ onAuthed }) => {
             }`}
           >
             <UserPlus className="w-4 h-4" />
-            <span>Register</span>
+            <span>{t('auth.tabRegister')}</span>
           </button>
         </div>
 
@@ -138,7 +150,7 @@ const Auth: React.FC<AuthProps> = ({ onAuthed }) => {
 
         <div className="space-y-4" onKeyDown={onKeyDown}>
           <div>
-            <label className="block text-sm font-medium text-gray-700 mb-1">Username</label>
+            <label className="block text-sm font-medium text-gray-700 mb-1">{t('auth.username')}</label>
             <input
               className={inputClass}
               value={username}
@@ -150,7 +162,7 @@ const Auth: React.FC<AuthProps> = ({ onAuthed }) => {
           {mode === 'register' && (
             <>
               <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">Email</label>
+                <label className="block text-sm font-medium text-gray-700 mb-1">{t('auth.email')}</label>
                 <input
                   type="email"
                   className={inputClass}
@@ -161,7 +173,7 @@ const Auth: React.FC<AuthProps> = ({ onAuthed }) => {
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Name</label>
+                  <label className="block text-sm font-medium text-gray-700 mb-1">{t('auth.firstName')}</label>
                   <input
                     className={inputClass}
                     value={firstName}
@@ -169,7 +181,7 @@ const Auth: React.FC<AuthProps> = ({ onAuthed }) => {
                   />
                 </div>
                 <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Surname</label>
+                  <label className="block text-sm font-medium text-gray-700 mb-1">{t('auth.lastName')}</label>
                   <input
                     className={inputClass}
                     value={lastName}
@@ -178,7 +190,7 @@ const Auth: React.FC<AuthProps> = ({ onAuthed }) => {
                 </div>
               </div>
               <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">Affiliation</label>
+                <label className="block text-sm font-medium text-gray-700 mb-1">{t('auth.affiliation')}</label>
                 <input
                   className={inputClass}
                   value={affiliation}
@@ -189,7 +201,7 @@ const Auth: React.FC<AuthProps> = ({ onAuthed }) => {
           )}
 
           <div>
-            <label className="block text-sm font-medium text-gray-700 mb-1">Password</label>
+            <label className="block text-sm font-medium text-gray-700 mb-1">{t('auth.password')}</label>
             <input
               type="password"
               className={inputClass}
@@ -205,13 +217,11 @@ const Auth: React.FC<AuthProps> = ({ onAuthed }) => {
             className="w-full flex items-center justify-center space-x-2 bg-green-600 text-white py-2.5 rounded-lg font-medium hover:bg-green-700 transition-colors disabled:opacity-50"
           >
             {loading && <Loader2 className="w-4 h-4 animate-spin" />}
-            <span>{mode === 'login' ? 'Sign In' : 'Register'}</span>
+            <span>{mode === 'login' ? t('auth.submitLogin') : t('auth.submitRegister')}</span>
           </button>
 
           {mode === 'register' && (
-            <p className="text-xs text-gray-500 text-center">
-              New accounts require administrator approval before first sign-in.
-            </p>
+            <p className="text-xs text-gray-500 text-center">{t('auth.approvalNotice')}</p>
           )}
         </div>
       </div>

@@ -2,6 +2,7 @@
 import React, { useEffect, useState } from 'react';
 import { LogOut, ShieldCheck, Loader2 } from 'lucide-react';
 import { Navigation } from './components/common/Navigation';
+import { LanguageSwitcher } from './components/common/LanguageSwitcher';
 import HomePage from './pages/HomePage';
 import SubmitPipeline from './pages/SubmitPipeline';
 import JobMonitoring from './pages/JobMonitoring';
@@ -10,12 +11,16 @@ import Auth from './pages/Auth';
 import Admin from './pages/Admin';
 import { authService, User } from './services/auth';
 import { installHttpInterceptor } from './services/http';
+import { I18nProvider, useI18n } from './i18n';
 import './styles/globals.css';
 
 // Attach the bearer token to every /api request (and bounce on 401).
 installHttpInterceptor();
 
-function App() {
+// Inner component so that useI18n() is called under the provider.
+function AppShell() {
+  const { t } = useI18n();
+
   const [user, setUser] = useState<User | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
 
@@ -87,7 +92,8 @@ function App() {
       {/* Account bar */}
       <div className="bg-white border-b border-gray-200 px-4 py-2 flex items-center justify-end gap-3 text-sm">
         <span className="text-gray-600">
-          Signed in as <span className="font-medium text-gray-900">{user.username}</span>
+          {t('app.signedInAs')}{' '}
+          <span className="font-medium text-gray-900">{user.username}</span>
         </span>
         {user.is_admin && (
           <button
@@ -95,7 +101,7 @@ function App() {
             className="flex items-center gap-1 px-2.5 py-1 rounded text-green-700 hover:bg-green-50"
           >
             <ShieldCheck className="w-4 h-4" />
-            Admin
+            {t('app.admin')}
           </button>
         )}
         <button
@@ -103,8 +109,9 @@ function App() {
           className="flex items-center gap-1 px-2.5 py-1 rounded text-gray-700 hover:bg-gray-100"
         >
           <LogOut className="w-4 h-4" />
-          Log out
+          {t('app.logout')}
         </button>
+        <LanguageSwitcher className="ml-1" />
       </div>
 
       <Navigation
@@ -115,6 +122,14 @@ function App() {
       />
       {renderPage()}
     </div>
+  );
+}
+
+function App() {
+  return (
+    <I18nProvider>
+      <AppShell />
+    </I18nProvider>
   );
 }
 

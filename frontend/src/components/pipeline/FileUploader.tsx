@@ -1,6 +1,7 @@
 // frontend/src/components/pipeline/FileUploader.tsx
 import React, { useRef } from 'react';
 import { Upload, FileText, X, Archive } from 'lucide-react';
+import { useI18n } from '../../i18n';
 
 interface FileUploaderProps {
   onFileSelect: (file: File) => void;
@@ -12,20 +13,25 @@ interface FileUploaderProps {
   acceptedFormats?: string[];
 }
 
+const DEFAULT_HINT = '.fastq, .fasta, .fastq.gz, .tar.gz, .zip';
+
 export const FileUploader: React.FC<FileUploaderProps> = ({
   onFileSelect,
   file,
   onRemove,
   disabled = false,
-  label = 'Upload Genome Sequence File',
-  hint = '.fastq, .fasta, .fastq.gz, .tar.gz, .zip',
+  label,
+  hint = DEFAULT_HINT,
   acceptedFormats = [
     '.fasta', '.fastq', '.fa', '.fq',
     '.fasta.gz', '.fastq.gz', '.fa.gz', '.fq.gz',
     '.gz', '.gzip', '.tar.gz', '.tgz', '.zip',
   ],
 }) => {
+  const { t } = useI18n();
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const resolvedLabel = label ?? t('uploader.defaultLabel');
 
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
@@ -57,7 +63,7 @@ export const FileUploader: React.FC<FileUploaderProps> = ({
 
   return (
     <div>
-      <label className="block text-sm font-medium text-gray-700 mb-2">{label}</label>
+      <label className="block text-sm font-medium text-gray-700 mb-2">{resolvedLabel}</label>
       <div
         className={`border-2 border-dashed rounded-lg p-6 text-center transition-colors ${
           disabled
@@ -72,9 +78,7 @@ export const FileUploader: React.FC<FileUploaderProps> = ({
         {!file ? (
           <>
             <Upload className="w-10 h-10 mx-auto text-gray-400 mb-3" />
-            <p className="text-gray-600 text-sm mb-1">
-              Drag and drop or click to browse
-            </p>
+            <p className="text-gray-600 text-sm mb-1">{t('uploader.dragDrop')}</p>
             <p className="text-gray-400 text-xs mb-3">{hint}</p>
             <input
               ref={fileInputRef}
@@ -94,7 +98,7 @@ export const FileUploader: React.FC<FileUploaderProps> = ({
                   : 'bg-green-600 text-white hover:bg-green-700'
               }`}
             >
-              Select File
+              {t('uploader.select')}
             </button>
           </>
         ) : (

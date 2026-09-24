@@ -1,6 +1,7 @@
 // frontend/src/components/common/Navigation.tsx
 import React from 'react';
 import { Home, Upload, Activity, BarChart3, FileText, ArrowLeft } from 'lucide-react';
+import { useI18n, TranslationKey } from '../../i18n';
 
 interface NavigationProps {
   currentPage: string;
@@ -9,18 +10,20 @@ interface NavigationProps {
   canGoBack: boolean;
 }
 
+const MENU_ITEMS: { id: string; labelKey: TranslationKey; icon: React.ComponentType<{ className?: string }> }[] = [
+  { id: 'home', labelKey: 'nav.home', icon: Home },
+  { id: 'pipeline', labelKey: 'nav.pipeline', icon: Upload },
+  { id: 'monitor', labelKey: 'nav.monitor', icon: Activity },
+  { id: 'results', labelKey: 'nav.results', icon: BarChart3 },
+];
+
 export const Navigation: React.FC<NavigationProps> = ({
   currentPage,
   setCurrentPage,
   goBack,
   canGoBack,
 }) => {
-  const menuItems = [
-    { id: 'home', label: 'Home', icon: Home },
-    { id: 'pipeline', label: 'Submit Pipeline', icon: Upload },
-    { id: 'monitor', label: 'Monitor Task', icon: Activity },
-    { id: 'results', label: 'View Results', icon: BarChart3 }
-  ];
+  const { t } = useI18n();
 
   return (
     <nav className="bg-black text-white p-4 shadow-lg">
@@ -29,7 +32,7 @@ export const Navigation: React.FC<NavigationProps> = ({
           <button
             onClick={goBack}
             disabled={!canGoBack}
-            title="Back to previous page"
+            title={t('nav.backTitle')}
             className={`flex items-center space-x-2 px-4 py-2 rounded transition-colors ${
               canGoBack
                 ? 'hover:bg-gray-800 text-gray-300'
@@ -37,15 +40,15 @@ export const Navigation: React.FC<NavigationProps> = ({
             }`}
           >
             <ArrowLeft className="w-4 h-4" />
-            <span>Back</span>
+            <span>{t('nav.back')}</span>
           </button>
           <div className="flex items-center space-x-2">
             <FileText className="w-8 h-8 text-green-400" />
-            <span className="text-xl font-bold">Virus Genome Pipeline</span>
+            <span className="text-xl font-bold">{t('app.title')}</span>
           </div>
         </div>
         <div className="flex space-x-6">
-          {menuItems.map((item) => {
+          {MENU_ITEMS.map((item) => {
             const Icon = item.icon;
             return (
               <button
@@ -58,7 +61,7 @@ export const Navigation: React.FC<NavigationProps> = ({
                 }`}
               >
                 <Icon className="w-4 h-4" />
-                <span>{item.label}</span>
+                <span>{t(item.labelKey)}</span>
               </button>
             );
           })}
