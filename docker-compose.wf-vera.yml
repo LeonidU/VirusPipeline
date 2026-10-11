@@ -32,12 +32,10 @@ services:
   #   3. Environment vars for the new pipeline type
   workers:
     environment:
-      # Existing vars are inherited from the base docker-compose.yml
-      # Add wf-vera specific config:
       WF_VERA_IMAGE: "wf-vera:latest"
-      WF_VERA_DEFAULT_THREADS: "8"
-      WF_VERA_DEFAULT_MEMORY: "12g"
-      WF_VERA_DEFAULT_CPUS: "8"
+      DOCKER_NETWORK: "pipeline_network"
+      PIPELINE_CPUS: "16"
+      PIPELINE_MEMORY_GB: "48"
       DOCKER_NETWORK: "pipeline_network"
     volumes:
       # The worker already mounts docker.sock; ensure the shared data

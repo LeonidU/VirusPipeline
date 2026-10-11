@@ -25,7 +25,9 @@ set -euo pipefail
 # =============================================================================
 
 JOB_ID="${JOB_ID:-unknown}"
-THREADS="${THREADS:-8}"
+#THREADS="${THREADS:-16}"
+THREADS="${THREADS:?THREADS not set (PIPELINE_CPUS in docker-compose.wf-vera.yml)}"
+MAX_MEMORY_GB="${MAX_MEMORY_GB:?MAX_MEMORY_GB not set (PIPELINE_MEMORY_GB in docker-compose.wf-vera.yml)}"
 SKIP_DB_BUILD="true"
 #"${SKIP_DB_BUILD:-false}"
 WORK_DIR="/root/work_${JOB_ID}"
@@ -184,8 +186,9 @@ mmseqs_easy_taxonomy_refseq_viral_db: "${MMSEQS_NUC_DB}"
 host_index: "${HOST_INDEX}"
 host_fasta: "${HOST_FASTA}"
 contam_fasta: ""
-max_cpus: 4
-max_memory: "12.GB"
+max_cpus: ${THREADS}
+max_memory_gb: ${MAX_MEMORY_GB}
+max_memory: "${MAX_MEMORY_GB}.GB"
 spades_mode: "${SPADES_MODE}"
 contig_len_filter: ${CONTIG_LEN_FILTER}
 min_orf_len: 30
@@ -218,7 +221,7 @@ nextflow run main.nf \
     -profile local \
     -work-dir "${WORK_DIR}/nf_work" \
     --max_cpus "${THREADS}" \
-    --max_memory "12.GB" \
+    --max_memory "${MAX_MEMORY_GB}.GB" \
     --split-memory-limit \
     2>&1 | tee "${WORK_DIR}/nextflow.log"
 NF_EXIT=$?

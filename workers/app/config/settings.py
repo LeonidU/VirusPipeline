@@ -11,13 +11,24 @@ class Settings:
     """Application settings loaded from environment variables."""
     
     # Database
-    database_url: str = field(
-        default_factory=lambda: os.getenv(
-            "DATABASE_URL", 
-            "postgresql://pipeline_user:f5wjZ6hNLUWmeDVE@postgres:5432/pipeline_db"
-        )
+    database_password: str = field(default_factory=lambda: os.getenv("POSTGRES_PASSWORD", ""))
+    database_user: str = field(default_factory=lambda: os.getenv("POSTGRES_USER", ""))
+    database_name: str = field(default_factory=lambda: os.getenv("POSTGRES_DB", ""))
+    database_url: str = field(default_factory=lambda: os.getenv("DATABASE_URL", ""))
+    def __post_init__(self) -> None:
+        if not self.database_url:
+            self.database_url = (
+                f"postgresql://{quote_plus(self.database_user)}:"
+                f"{quote_plus(self.database_password)}"
+                f"@postgres:5432/{self.database_name}"
+            )
+
+    pipeline_cpus: int = field(
+        default_factory=lambda: int(os.environ["PIPELINE_CPUS"])
     )
-    
+    pipeline_memory_gb: int = field(
+        default_factory=lambda: int(os.environ["PIPELINE_MEMORY_GB"])
+    )
     # Redis
     redis_url: str = field(
         default_factory=lambda: os.getenv("REDIS_URL", "redis://redis:6379/0")
@@ -61,6 +72,9 @@ class Settings:
         default_factory=lambda: os.getenv("LOG_LEVEL", "INFO")
     )
 
+    @property
+    def nextflow_memory_gb(self) -> int:
+        return max(2, self.pipeline_memory_gb - 4)
 
 # Singleton instance
 settings = Settings()

@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from app.config.settings import settings
 from app.utils.logger import get_logger
+from app.utils.storage_client import get_storage_client
 
 logger = get_logger(__name__)
 
@@ -127,9 +128,9 @@ class PipelineExecutor:
                 else:
                     # Fallback: treat as MinIO object name and download
                     try:
-                        from app.utils import storage_client
+#                        from app.utils import storage_client
                         local_input = input_dir / os.path.basename(input_file)
-                        storage_client.download_file(input_file, str(local_input))
+                        get_storage_client().download_file(input_file, str(local_input))
                         self._log(logs, f"Downloaded from MinIO: {input_file}")
                     except Exception as e:
                         self._log(logs, f"ERROR: Cannot find input file: {input_file} ({e})")
@@ -171,7 +172,7 @@ class PipelineExecutor:
                     dbs_dir = ext_db
 
             # Thread count
-            threads = str(params.get("threads", 8))
+#            threads = str(params.get("threads", 8))
 
             # Parameters JSON for the entrypoint — write to file instead
             # of passing via -e, because JSON braces/quotes break Docker CLI
@@ -227,12 +228,13 @@ class PipelineExecutor:
                 "-e", f"OUTPUT_DIR={output_dir}",
                 "-e", f"DBS_DIR={dbs_dir}",
                 "-e", f"JOB_ID={job_id}",
-                "-e", f"THREADS={threads}",
+                "-e", f"THREADS={settings.pipeline_cpus}",
+                "-e", f"MAX_MEMORY_GB={settings.nextflow_memory_gb}",
                 "-e", f"SKIP_DB_BUILD={skip_db_build}",
                 "-e", f"PARAMETERS_FILE={params_file}",
                 # Resource limits
-                "--memory", params.get("max_memory", "22g"),
-                "--cpus", str(params.get("max_cpus", 8)),
+                "--memory", params.get("max_memory", "80g"),
+                "--cpus", str(params.get("max_cpus", 16)),
                 # Apptainer/Singularity inside Docker needs privileges
                 "--privileged",
                 # Network
@@ -274,9 +276,9 @@ class PipelineExecutor:
                 output_archive = self._archive_output(output_dir, job_id)
                 if output_archive:
                     try:
-                        from app.utils import storage_client
+#                        from app.utils import storage_client
                         output_key = f"outputs/{job_id}/wf_vera_results.tar.gz"
-                        storage_client.upload_file(output_archive, output_key)
+                        get_storage_client().upload_file(output_archive, output_key)
                         output["output_archive_key"] = output_key
                         self._log(logs, f"Uploaded results archive to {output_key}")
                     except Exception as e:
@@ -377,9 +379,9 @@ class PipelineExecutor:
             self._update_progress(10, "Preparing execution environment")
 
             if input_file:
-                from app.utils import storage_client
+#                from app.utils import storage_client
                 local_input = work_dir / "input.csv"
-                storage_client.download_file(input_file, str(local_input))
+                get_storage_client().download_file(input_file, str(local_input))
                 input_data["input_file"] = "/data/input.csv"
                 input_data["output_file"] = "/data/output.csv"
                 self._log(logs, f"Downloaded input file: {input_file}")
@@ -396,8 +398,8 @@ class PipelineExecutor:
                 "--name", f"pipeline-{job_id}",
                 "-v", f"{work_dir}:/data",
                 "--network", settings.docker_network,
-                "--memory", "22g",
-                "--cpus", "8",
+                "--memory", f"{settings.pipeline_memory_gb}g",
+                "--cpus", str(settings.pipeline_cpus),
                 image,
                 "/data/input.json",
             ]
@@ -412,9 +414,9 @@ class PipelineExecutor:
 
                     output_file_path = work_dir / "output.csv"
                     if output_file_path.exists():
-                        from app.utils import storage_client
+#                        from app.utils import storage_client
                         output_key = f"outputs/{job_id}/output.csv"
-                        storage_client.upload_file(str(output_file_path), output_key)
+                        get_storage_client().upload_file(str(output_file_path), output_key)
                         output["output_file_key"] = output_key
                         self._log(logs, f"Uploaded output to: {output_key}")
 
@@ -655,7 +657,7 @@ class PipelineExecutor:
     def _upload_key_files(self, output_dir: Path, job_id: str, logs: list):
         """Upload Kraken2 reports and LCA files to MinIO for the API."""
         try:
-            from app.utils import storage_client
+#            from app.utils import storage_client
             import glob as g
 
             key_patterns = [
@@ -669,7 +671,7 @@ class PipelineExecutor:
                     rel = os.path.relpath(fpath, str(output_dir))
                     obj_key = f"outputs/{job_id}/{rel}"
                     try:
-                        storage_client.upload_file(fpath, obj_key)
+                        get_storage_client().upload_file(fpath, obj_key)
                         self._log(logs, f"Uploaded {rel} → {obj_key}")
                     except Exception as e:
                         self._log(logs, f"Warning: upload of {rel} failed: {e}")
