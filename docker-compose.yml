@@ -14,7 +14,8 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
     ports:
-      - "5432:5432"
+#      - "5432:5432"
+      - "127.0.0.1:5432:5432" #Чтобы курва-бобер мог работать
     networks:
       - pipeline_network
     healthcheck:
@@ -35,10 +36,14 @@ services:
     volumes:
       - seaweedfs_data:/data
       - ./deployment/seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro
+#    ports:
+#      - "8333:8333"   # S3 API
+#      - "8888:8888"   # filer UI — браузер по файлам, замена MinIO Console
+#      - "9333:9333"   # master UI/status
     ports:
-      - "8333:8333"   # S3 API
-      - "8888:8888"   # filer UI — браузер по файлам, замена MinIO Console
-      - "9333:9333"   # master UI/status
+      - "127.0.0.1:8333:8333"     # S3 API
+      - "127.0.0.1:8888:8888"     # filer UI
+      - "127.0.0.1:9333:9333"     # master UI
     networks:
       - pipeline_network
     healthcheck:
@@ -52,7 +57,8 @@ services:
     image: redis:7-alpine
     container_name: pipeline_redis
     ports:
-      - "6379:6379"
+#      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
     networks:
@@ -83,7 +89,8 @@ services:
     volumes:
       - ./backend:/app
     ports:
-      - "8000:8000"
+#      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     depends_on:
       seaweedfs:
         condition: service_healthy
@@ -152,7 +159,8 @@ services:
       CELERY_BROKER_URL: redis://redis:6379/0
       FLOWER_PORT: 5555
     ports:
-      - "5555:5555"
+#      - "5555:5555"
+      - "127.0.0.1:5555:5555"
     depends_on:
       - redis
     networks:
@@ -165,7 +173,11 @@ services:
       dockerfile: Dockerfile
     container_name: pipeline_frontend
     ports:
-      - "3000:80"
+      - "80:80"
+      - "443:443"
+    volumes:
+      - /etc/letsencrypt:/etc/letsencrypt:ro
+      - /var/www/certbot:/var/www/certbot:ro
     networks:
       - pipeline_network
     depends_on:

@@ -233,8 +233,8 @@ class PipelineExecutor:
                 "-e", f"SKIP_DB_BUILD={skip_db_build}",
                 "-e", f"PARAMETERS_FILE={params_file}",
                 # Resource limits
-                "--memory", params.get("max_memory", "80g"),
-                "--cpus", str(params.get("max_cpus", 16)),
+                "--memory", f"{settings.pipeline_memory_gb}g",
+                "--cpus", str(settings.pipeline_cpus),
                 # Apptainer/Singularity inside Docker needs privileges
                 "--privileged",
                 # Network

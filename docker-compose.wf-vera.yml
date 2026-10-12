@@ -34,8 +34,8 @@ services:
     environment:
       WF_VERA_IMAGE: "wf-vera:latest"
       DOCKER_NETWORK: "pipeline_network"
-      PIPELINE_CPUS: "16"
-      PIPELINE_MEMORY_GB: "48"
+      PIPELINE_CPUS: "18"
+      PIPELINE_MEMORY_GB: "85"
       DOCKER_NETWORK: "pipeline_network"
     volumes:
       # The worker already mounts docker.sock; ensure the shared data
@@ -76,7 +76,10 @@ services:
     environment:
       HOST_GENOMES_DIR: "/host"
       DBS_DIR: "/db"
-
+  celery_beat:
+    environment:
+      PIPELINE_CPUS: "18"
+      PIPELINE_MEMORY_GB: "85"
 
 volumes:
   pipeline_data:
