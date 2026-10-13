@@ -4,6 +4,7 @@
 import json
 import logging
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -76,6 +77,10 @@ def execute_pipeline(
     """
     logger.info(f"Starting pipeline execution: {job_id}, type: {pipeline_type}")
 
+    # Temporary directories holding the downloaded inputs. They live in the worker
+    # container's own filesystem and used to be left behind after every job.
+    temp_dirs = []
+
     try:
         db_client.update_job_status(
             job_id,
@@ -113,6 +118,7 @@ def execute_pipeline(
         # with their original filenames restored
         downloaded_paths = []
         temp_dir = tempfile.mkdtemp(prefix=f"job_{job_id}_")
+        temp_dirs.append(temp_dir)
 
         if input_files_meta:
             # New flow: download each file listed in input_data.files[]
@@ -130,6 +136,7 @@ def execute_pipeline(
                     object_name=minio_path,
                     job_id=job_id,
                 )
+                temp_dirs.append(os.path.dirname(dl_path))
 
                 # Rename UUID back to original filename
                 final_path = os.path.join(temp_dir, orig_name)
@@ -149,6 +156,7 @@ def execute_pipeline(
                 object_name=input_file_path,
                 job_id=job_id,
             )
+            temp_dirs.append(os.path.dirname(dl_path))
             if dl_path and original_filename:
                 final_path = os.path.join(temp_dir, original_filename)
                 if dl_path != final_path:
@@ -260,6 +268,11 @@ def execute_pipeline(
             message=f"Pipeline failed: {str(e)}",
         )
         raise
+    finally:
+        # The executor has copied the inputs into its own work dir (and removed that
+        # too), so nothing references these directories any more.
+        for d in temp_dirs:
+            shutil.rmtree(d, ignore_errors=True)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

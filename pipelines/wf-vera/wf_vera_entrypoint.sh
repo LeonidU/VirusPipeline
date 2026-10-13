@@ -68,6 +68,10 @@ fi
 SPADES_MODE=$(echo "${PARAMS_JSON}" | python3 -c "import sys,json; p=json.load(sys.stdin); print(p.get('spades_mode','rnaviral'))" 2>/dev/null || echo "rnaviral")
 CONTIG_LEN_FILTER=$(echo "${PARAMS_JSON}" | python3 -c "import sys,json; p=json.load(sys.stdin); print(p.get('contig_len_filter',200))" 2>/dev/null || echo "200")
 DO_KRAKEN2=$(echo "${PARAMS_JSON}" | python3 -c "import sys,json; p=json.load(sys.stdin); print(str(p.get('do_kraken2',True)).lower())" 2>/dev/null || echo "true")
+# keep_intermediates=true keeps the whole Nextflow output tree (BAMs, QC reports, MultiQC,
+# pipeline_info ...) for debugging. By default only the final results listed in
+# FINAL_RESULT_PATTERNS below leave the container, everything else is discarded with the work dir.
+KEEP_INTERMEDIATES=$(echo "${PARAMS_JSON}" | python3 -c "import sys,json; p=json.load(sys.stdin); print(str(bool(p.get('keep_intermediates',False))).lower())" 2>/dev/null || echo "false")
 
 HOST_INDEX=$(echo "${PARAMS_JSON}" | python3 -c "import sys,json; p=json.load(sys.stdin); print(p.get('host_index','') or '')" 2>/dev/null || echo "")
 HOST_FASTA=$(echo "${PARAMS_JSON}" | python3 -c "import sys,json; p=json.load(sys.stdin); print(p.get('host_fasta','') or '')" 2>/dev/null || echo "")
@@ -196,6 +200,11 @@ min_orf_len: 30
 save_mmseqs_results: true
 save_mmseqs_protein_results: true
 safe_sent_for_extension: true
+
+# heavy intermediates (contig BAM, assembly graph, pre-screen hit table)
+save_contig_alignments: ${KEEP_INTERMEDIATES}
+save_assembly_extras: ${KEEP_INTERMEDIATES}
+save_mmseqs_prescreen_results: ${KEEP_INTERMEDIATES}
 YAML
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -232,9 +241,45 @@ set -e
 # ─────────────────────────────────────────────────────────────────────────────
 log "Nextflow exited with code ${NF_EXIT}"
 
-# Copy the raw Nextflow output tree (may not exist if NF failed early)
+# Final results that leave the container (the worker archives and uploads ${RESULTS_DIR}
+# as a whole). Paths are relative to ${NF_OUTDIR}; `*` also matches directory separators.
+# Everything else Nextflow published (BAM, QC/MultiQC reports, pipeline_info, logs) is only
+# read by parse_vera_results.py into results.json and then deleted together with the work dir.
+FINAL_RESULT_PATTERNS=(
+    # contigs: full assembly + the contigs classified as viral
+    "./assembly/*.contigs.fa.gz"
+    "./pivot/*_selected_for_extension.fa.gz"
+    # taxonomy tree: Kraken-style reports of MMseqs2 (protein, nucleotide) and Kraken2
+    "./taxonomy/*_report"
+    "./taxonomy/kraken2/*.report.txt"
+    # species / contig tables
+    "./pivot/*_extended_table.tsv"
+    "./taxonomy/*_lca.tsv"
+    "./taxonomy/*_selected.tsv"
+    "./taxonomy/*_filtered_taxa.tsv"
+    "./taxonomy/mmseqs_nucleotide/*_tophit_aln"
+)
+
+collect_final_results() {
+    local src="$1" dst="$2" pat
+    local find_args=()
+    for pat in "${FINAL_RESULT_PATTERNS[@]}"; do
+        find_args+=( -o -path "${pat}" )
+    done
+    mkdir -p "${dst}"
+    ( cd "${src}" && find . -type f \( "${find_args[@]:1}" \) -print0 \
+        | xargs -0 -r cp --parents -t "${dst}" )
+}
+
 if [[ -d "${NF_OUTDIR}" ]]; then
-    cp -r "${NF_OUTDIR}" "${RESULTS_DIR}/nf_results" || true
+    if [[ "${KEEP_INTERMEDIATES}" == "true" ]]; then
+        log "keep_intermediates=true: copying the whole Nextflow output tree"
+        cp -r "${NF_OUTDIR}" "${RESULTS_DIR}/nf_results" || true
+    else
+        collect_final_results "${NF_OUTDIR}" "${RESULTS_DIR}/nf_results" || true
+    fi
+    log "Results kept: $(find "${RESULTS_DIR}/nf_results" -type f 2>/dev/null | wc -l) file(s)," \
+        "$(du -sh "${RESULTS_DIR}/nf_results" 2>/dev/null | cut -f1) (Nextflow published $(du -sh "${NF_OUTDIR}" | cut -f1))"
 fi
 
 # Copy Nextflow log
