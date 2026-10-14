@@ -113,6 +113,39 @@ class StorageClient:
             logger.error(f"Failed to generate presigned URL: {e}")
             raise
 
+    def delete_prefix(self, prefix: str, bucket: Optional[str] = None) -> int:
+        """Delete every object under ``prefix`` in ``bucket`` (default: own bucket).
+
+        Returns the number of objects removed. A missing bucket counts as empty.
+        Deleting in SeaweedFS only marks the needles; the disk space comes back
+        after a vacuum (see cleanup_task).
+        """
+        from minio.deleteobjects import DeleteObject
+
+        bucket = bucket or self.bucket
+        if not prefix:
+            raise ValueError("refusing to delete with an empty prefix")
+        try:
+            if not self.client.bucket_exists(bucket):
+                return 0
+            names = [
+                obj.object_name
+                for obj in self.client.list_objects(bucket, prefix=prefix, recursive=True)
+            ]
+            if not names:
+                return 0
+            errors = list(self.client.remove_objects(
+                bucket, [DeleteObject(n) for n in names]
+            ))
+            for err in errors:
+                logger.warning(f"Failed to delete {bucket}/{err.object_name}: {err.message}")
+            removed = len(names) - len(errors)
+            logger.info(f"Deleted {removed} object(s) under {bucket}/{prefix}")
+            return removed
+        except S3Error as e:
+            logger.error(f"Failed to delete prefix {bucket}/{prefix}: {e}")
+            raise
+
     def list_objects(self, prefix: Optional[str] = None) -> list:
         self.ensure_bucket()
         try:
