@@ -135,6 +135,10 @@ else
     MMSEQS_PROT_DB="${DEMO_DIR}/databases/mmseqs_protein_toydb"
     MMSEQS_NUC_DB="${DEMO_DIR}/databases/mmseqs_nucleotide_toydb"
 fi
+MMSEQS_VIRAL_DB=""
+if [[ -d "${DBS_DIR_PATH}/mmseqs/uniref90_viral" ]]; then
+    MMSEQS_VIRAL_DB="${DBS_DIR_PATH}/mmseqs/uniref90_viral"
+fi
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 3. Build samplesheet from input files
@@ -186,6 +190,7 @@ kraken2_db: "${KRAKEN2_DB}"
 
 mmseqs_easy_taxonomy_protein_db: "${MMSEQS_PROT_DB}"
 mmseqs_easy_taxonomy_refseq_viral_db: "${MMSEQS_NUC_DB}"
+mmseqs_viral_prescreen_db: "${MMSEQS_VIRAL_DB}"
 
 host_index: "${HOST_INDEX}"
 host_fasta: "${HOST_FASTA}"
