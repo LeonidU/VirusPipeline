@@ -22,7 +22,8 @@ from app.schemas.user import UserOut
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/users", tags=["users"])
-
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
+from app.core.notifications import notify_user_approved
 
 @router.get("", response_model=List[UserOut])
 def list_users(
@@ -48,18 +49,23 @@ def list_pending_users(
 @router.post("/{user_id}/approve", response_model=UserOut)
 def approve_user(
     user_id: int,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     _admin: User = Depends(require_admin),
 ):
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
+    was_active = user.is_active
     user.is_active = True
     db.commit()
     db.refresh(user)
     logger.info("Approved user %s", user.username)
+    if not was_active:  # no mail on a repeated click
+        background_tasks.add_task(
+            notify_user_approved, user.email, user.first_name, user.username
+        )
     return user
-
 
 def _purge_user_data(db: Session, username: str) -> dict:
     """Delete a user's job rows and their MinIO objects."""

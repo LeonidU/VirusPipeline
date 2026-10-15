@@ -17,6 +17,7 @@ from celery.exceptions import Terminated
 from app.executor.pipeline_executor import PipelineExecutor
 from app.utils.db_client import DBClient, JobStatus
 from app.utils.logger import get_logger
+from app.utils.notifications import notify_job
 
 logger = get_logger(__name__)
 
@@ -88,7 +89,7 @@ def execute_pipeline(
             message="Pipeline started",
             celery_task_id=self.request.id,
         )
-
+        notify_job(job_id, "started")
         # Storage configuration
         minio_endpoint = os.getenv("MINIO_ENDPOINT", "minio:9000")
         minio_access_key = os.getenv("MINIO_ACCESS_KEY", "")
@@ -241,7 +242,7 @@ def execute_pipeline(
                 output_data=output_data,
                 output_file=output_file_path,
             )
-
+            notify_job(job_id, "completed")
             logger.info(f"Pipeline execution completed: {job_id}")
             return {"success": True, "job_id": job_id, "result": output_data}
         else:
@@ -256,6 +257,7 @@ def execute_pipeline(
                 error=error_msg,
                 message=f"Pipeline failed: {error_msg}",
             )
+            notify_job(job_id, "failed", error=error_msg)   # ← add
             logger.error(f"Pipeline failed: {job_id} – {error_msg}")
             return {"success": False, "job_id": job_id, "error": error_msg}
 
@@ -267,6 +269,7 @@ def execute_pipeline(
             error=str(e),
             message=f"Pipeline failed: {str(e)}",
         )
+        notify_job(job_id, "failed", error=str(e))   
         raise
     finally:
         # The executor has copied the inputs into its own work dir (and removed that

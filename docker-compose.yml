@@ -68,6 +68,9 @@ services:
 
 
   backend:
+    env_file: .env 
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     build:
       context: ./backend
       dockerfile: Dockerfile
@@ -79,7 +82,7 @@ services:
       JWT_SECRET_KEY: ${JWT_SECRET_KEY}
       ADMIN_USERNAME: ${ADMIN_USERNAME}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD}
-      ADMIN_EMAIL: you@example.org
+      ADMIN_EMAIL: admin@pandoradb.org
       MINIO_ENDPOINT: seaweedfs:8333
       MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY}
       MINIO_SECRET_KEY: ${MINIO_SECRET_KEY}
@@ -101,6 +104,9 @@ services:
 
 
   workers:
+    env_file: .env 
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     build:
       context: ./workers
       dockerfile: Dockerfile
