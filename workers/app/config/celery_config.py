@@ -1,5 +1,6 @@
 # workers/app/config/celery_config.py
 import os
+from celery.schedules import crontab
 from kombu import Exchange, Queue
 
 
@@ -45,6 +46,19 @@ class CeleryConfig:
         Queue('monitoring', Exchange('monitoring'), routing_key='monitoring'),
     )
     
+    # Periodic tasks (run by `celery -A app.celery_app beat`, see docker-compose.yml).
+    # The worker consumes the queues listed in its command line, 'maintenance' is
+    # not among them, so periodic tasks are sent to 'default' explicitly.
+    beat_schedule = {
+        'cleanup-old-jobs': {
+            'task': 'app.tasks.cleanup_task.cleanup_old_jobs',
+            # daily, 03:17 UTC: delete finished jobs older than CLEANUP_RETENTION_DAYS
+            # (inputs, outputs, DB record) and trigger a SeaweedFS vacuum
+            'schedule': crontab(hour=3, minute=17),
+            'options': {'queue': 'default'},
+        },
+    }
+
     # Task routing
     task_routes = {
         'workers.app.tasks.pipeline_task.*': {'queue': 'pipeline'},

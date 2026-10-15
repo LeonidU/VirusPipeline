@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, Generator, Optional
 
-from sqlalchemy import create_engine, Column, String, Integer, DateTime, Text, JSON, Boolean
+from sqlalchemy import create_engine, func, Column, String, Integer, DateTime, Text, JSON, Boolean
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker, Session
 
@@ -241,22 +241,32 @@ class DBClient:
     
     @staticmethod
     def get_jobs_before_date(cutoff_date: datetime) -> list:
-        """Get completed/failed jobs before a cutoff date for cleanup."""
+        """Finished jobs (completed / failed / cancelled) that ended before cutoff_date.
+
+        Jobs that never recorded completed_at fall back to created_at, so a job
+        that failed before it was marked as such still ages out.
+        """
         with get_db() as db:
             jobs = db.query(Job).filter(
-                Job.status.in_([JobStatus.COMPLETED.value, JobStatus.FAILED.value]),
-                Job.completed_at < cutoff_date
+                Job.status.in_([
+                    JobStatus.COMPLETED.value,
+                    JobStatus.FAILED.value,
+                    JobStatus.CANCELLED.value,
+                ]),
+                func.coalesce(Job.completed_at, Job.created_at) < cutoff_date,
             ).all()
-            
+
             return [
                 {
                     "id": job.id,
                     "job_id": job.job_id,
+                    "status": job.status,
+                    "completed_at": (job.completed_at or job.created_at),
                     "output_file_path": job.output_file_path,
                 }
                 for job in jobs
             ]
-    
+
     @staticmethod
     def delete_job(job_id: str) -> bool:
         """Delete a job by job_id."""

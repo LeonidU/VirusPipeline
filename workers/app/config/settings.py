@@ -3,6 +3,7 @@
 
 import os
 from dataclasses import dataclass, field
+from urllib.parse import quote_plus
 from typing import Optional
 
 
@@ -67,6 +68,26 @@ class Settings:
         default_factory=lambda: int(os.getenv("MAX_CONCURRENT_JOBS", "10"))
     )
     
+    # Retention / cleanup (see app.tasks.cleanup_task)
+    cleanup_retention_days: int = field(
+        default_factory=lambda: int(os.getenv("CLEANUP_RETENTION_DAYS", "14"))
+    )
+    seaweedfs_master_url: str = field(
+        default_factory=lambda: os.getenv("SEAWEEDFS_MASTER_URL", "http://seaweedfs:9333")
+    )
+    vacuum_garbage_threshold: float = field(
+        default_factory=lambda: float(os.getenv("VACUUM_GARBAGE_THRESHOLD", "0.1"))
+    )
+    input_bucket: str = field(
+        default_factory=lambda: os.getenv("MINIO_INPUT_BUCKET", "pipeline-inputs")
+    )
+    output_bucket: str = field(
+        default_factory=lambda: os.getenv("MINIO_OUTPUT_BUCKET", "pipeline-outputs")
+    )
+    logs_bucket: str = field(
+        default_factory=lambda: os.getenv("MINIO_LOGS_BUCKET", "pipeline-logs")
+    )
+
     # Logging
     log_level: str = field(
         default_factory=lambda: os.getenv("LOG_LEVEL", "INFO")
