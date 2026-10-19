@@ -29,6 +29,16 @@ const API_BASE_URL =
 const TOKEN_KEY = 'authToken';
 const USER_KEY = 'user';
 
+async function postJson(path: string, body: unknown): Promise<{ ok: boolean; data: any }> {
+  const res = await fetch(`${API_BASE_URL}${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  return { ok: res.ok, data };
+}
+
 class AuthService {
   getToken(): string | null {
     return localStorage.getItem(TOKEN_KEY);
@@ -73,16 +83,35 @@ class AuthService {
   }
 
   async register(payload: RegisterPayload): Promise<string> {
-    const res = await fetch(`${API_BASE_URL}/api/v1/auth/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
+    const { ok, data } = await postJson('/api/v1/auth/register', payload);
+    if (!ok) {
       throw new Error(data.detail || 'Registration failed');
     }
     return data.message as string;
+  }
+
+  // ── Password reset ────────────────────────────────────────────────────────
+  // The backend answers the same way whether the e-mail exists or not, so the
+  // UI never learns (and never shows) whether an account is registered.
+  async requestPasswordReset(email: string): Promise<void> {
+    const { ok, data } = await postJson('/api/v1/auth/password-reset/request', { email });
+    if (!ok) {
+      throw new Error(typeof data.detail === 'string' ? data.detail : 'Request failed');
+    }
+  }
+
+  async verifyResetToken(token: string): Promise<boolean> {
+    const { ok } = await postJson('/api/v1/auth/password-reset/verify', { token });
+    return ok;
+  }
+
+  // Returns false if the link is invalid / used / expired.
+  async confirmPasswordReset(token: string, newPassword: string): Promise<boolean> {
+    const { ok } = await postJson('/api/v1/auth/password-reset/confirm', {
+      token,
+      new_password: newPassword,
+    });
+    return ok;
   }
 
   // Validate the stored token and refresh the cached user. Returns null if

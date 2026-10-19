@@ -125,6 +125,27 @@ export const en = {
   'params.db.vipr': 'ViPR Database',
   'params.db.custom': 'Custom Database',
   'params.phylo': 'Generate Phylogenetic Tree',
+  'auth.forgotLink': 'Forgot password?',
+  'auth.forgotTitle': 'Reset your password',
+  'auth.forgotText': 'Enter the e-mail address you registered with. If it is in our system, we will send you a one-time link to set a new password.',
+  'auth.forgotSubmit': 'Send reset link',
+  'auth.forgotSent': 'If an account with this e-mail exists, we have sent a reset link to it. Check your inbox and spam folder.',
+  'auth.backToLogin': 'Back to sign in',
+  'auth.errEmailRequired': 'Enter a valid e-mail address.',
+  'auth.errForgotFailed': 'Could not send the reset link. Please try again later.',
+
+  // ---- password reset (link from e-mail) ----
+  'reset.title': 'Set a new password',
+  'reset.checking': 'Checking the link…',
+  'reset.newPassword': 'New password',
+  'reset.repeatPassword': 'Repeat new password',
+  'reset.submit': 'Save new password',
+  'reset.success': 'Your password has been changed. You can now sign in with the new password.',
+  'reset.goToLogin': 'Go to sign in',
+  'reset.requestNew': 'Request a new link',
+  'reset.errInvalidLink': 'This link is invalid, has already been used, or has expired.',
+  'reset.errMismatch': 'Passwords do not match.',
+  'reset.errFailed': 'Could not change the password. Please try again later.',
 } as const;
 
 export type TranslationKey = keyof typeof en;

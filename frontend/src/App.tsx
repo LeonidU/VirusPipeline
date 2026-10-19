@@ -7,7 +7,8 @@ import HomePage from './pages/HomePage';
 import SubmitPipeline from './pages/SubmitPipeline';
 import JobMonitoring from './pages/JobMonitoring';
 import Results from './pages/Results';
-import Auth from './pages/Auth';
+import Auth, { AuthMode } from './pages/Auth';
+import ResetPassword from './pages/ResetPassword';
 import Admin from './pages/Admin';
 import { authService, User } from './services/auth';
 import { installHttpInterceptor } from './services/http';
@@ -17,12 +18,24 @@ import './styles/globals.css';
 // Attach the bearer token to every /api request (and bounce on 401).
 installHttpInterceptor();
 
+// The reset e-mail links to /reset-password?token=... (nginx serves
+// index.html for any path). Returns the token, '' if the path matches but the
+// token is missing, or null if this is not the reset page.
+function readResetToken(): string | null {
+  const path = window.location.pathname.replace(/\/+$/, '');
+  if (path !== '/reset-password') return null;
+  return new URLSearchParams(window.location.search).get('token') || '';
+}
+
 // Inner component so that useI18n() is called under the provider.
 function AppShell() {
   const { t } = useI18n();
 
   const [user, setUser] = useState<User | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
+
+  const [resetToken, setResetToken] = useState<string | null>(readResetToken);
+  const [authMode, setAuthMode] = useState<AuthMode>('login');
 
   const [currentPage, setCurrentPage] = useState('home');
   const [history, setHistory] = useState<string[]>([]);
@@ -53,8 +66,20 @@ function AppShell() {
   const handleLogout = () => {
     authService.logout();
     setUser(null);
+    setAuthMode('login');
     setCurrentPage('home');
     setHistory([]);
+  };
+
+  // Leaving the reset page: drop the token from the address bar and go to
+  // the login screen (signed out — the user should sign in with the new
+  // password).
+  const finishReset = (next: 'login' | 'forgot') => {
+    window.history.replaceState(null, '', '/');
+    authService.logout();
+    setUser(null);
+    setAuthMode(next);
+    setResetToken(null);
   };
 
   const renderPage = () => {
@@ -74,6 +99,11 @@ function AppShell() {
     }
   };
 
+  // The reset page is public and takes precedence over everything else.
+  if (resetToken !== null) {
+    return <ResetPassword token={resetToken} onDone={finishReset} />;
+  }
+
   // Block the app until we know whether the session is valid.
   if (!authChecked) {
     return (
@@ -84,7 +114,8 @@ function AppShell() {
   }
 
   if (!user) {
-    return <Auth onAuthed={setUser} />;
+    // key forces a fresh form when we arrive with a different initial mode
+    return <Auth key={authMode} onAuthed={setUser} initialMode={authMode} />;
   }
 
   return (
