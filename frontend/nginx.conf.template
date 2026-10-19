@@ -24,10 +24,14 @@ server {
         return 301 https://pandoradb.org$request_uri;
     }
 
-    # Chunked upload parts: stream straight to the backend instead of
-    # spooling every part to nginx's temp dir first.
-    location /api/v1/uploads/ {
-        proxy_pass http://backend:8000/api/v1/uploads/;
+    # Chunked upload API: stream request bodies straight to the backend
+    # instead of spooling every part to nginx's temp dir first.
+    # No trailing slash on purpose: a prefix location ending in "/" with a
+    # proxy_pass makes nginx answer "POST /api/v1/uploads" with a 301 to
+    # ".../uploads/", which the browser turns into a GET and the backend then
+    # bounces back with a (plain-http) 307 — blocked as mixed content.
+    location /api/v1/uploads {
+        proxy_pass http://backend:8000;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -80,10 +84,14 @@ server {
         try_files $uri $uri/ /index.html;
     }
 
-    # Chunked upload parts: stream straight to the backend instead of
-    # spooling every part to nginx's temp dir first.
-    location /api/v1/uploads/ {
-        proxy_pass http://backend:8000/api/v1/uploads/;
+    # Chunked upload API: stream request bodies straight to the backend
+    # instead of spooling every part to nginx's temp dir first.
+    # No trailing slash on purpose: a prefix location ending in "/" with a
+    # proxy_pass makes nginx answer "POST /api/v1/uploads" with a 301 to
+    # ".../uploads/", which the browser turns into a GET and the backend then
+    # bounces back with a (plain-http) 307 — blocked as mixed content.
+    location /api/v1/uploads {
+        proxy_pass http://backend:8000;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;

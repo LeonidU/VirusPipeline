@@ -100,7 +100,10 @@ services:
         condition: service_healthy
     networks:
       - pipeline_network
-    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    # --proxy-headers: trust X-Forwarded-Proto/For from nginx, so anything the
+    # backend builds from request.url (redirects, absolute links) says https.
+    # The backend is only reachable from the compose network, hence '*'.
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --proxy-headers --forwarded-allow-ips='*'
 
 
   workers:
