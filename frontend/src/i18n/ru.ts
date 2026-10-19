@@ -76,6 +76,8 @@ export const ru: Record<TranslationKey, string> = {
   'submit.uploading.oneFile': 'файл',
   'submit.uploading.twoFiles': '2 файла',
   'submit.submitting': 'Отправка в пайплайн...',
+  'submit.uploadedBytes': '{loaded} из {total}',
+  'submit.cancelUpload': 'Отменить загрузку',
   'submit.success': 'Пайплайн успешно запущен!',
   'submit.taskId': 'ID задачи: {id}',
   'submit.fixFollowing': 'Исправьте следующее:',

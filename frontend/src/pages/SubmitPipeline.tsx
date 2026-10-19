@@ -1,5 +1,5 @@
 // frontend/src/pages/SubmitPipeline.tsx
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { FileUploader } from '../components/pipeline/FileUploader';
 import { ParameterInput } from '../components/pipeline/ParameterInput';
 import { ProgressBar } from '../components/monitoring/ProgressBar';
@@ -8,6 +8,7 @@ import { getHostGenomes, HostGenome } from '../services/api';
 import { validators } from '../services/validation';
 import { useUploadLimits } from '../hooks/useUploadLimits';
 import { formatBytes } from '../utils/helpers';
+import { UploadAborted } from '../services/upload';
 import { PipelineParameters } from '../types/pipeline';
 import { CheckCircle, AlertTriangle } from 'lucide-react';
 import { useI18n } from '../i18n';
@@ -37,7 +38,10 @@ const SubmitPipeline: React.FC<SubmitPipelineProps> = ({ setCurrentPage, setGlob
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [taskId, setTaskId] = useState<string | null>(null);
   const [progress, setProgress] = useState(0);
+  const [uploaded, setUploaded] = useState<{ loaded: number; total: number } | null>(null);
   const [status, setStatus] = useState<string | null>(null);
+  // Lets the Cancel button stop an upload in flight (the server-side session is dropped too).
+  const abortRef = useRef<AbortController | null>(null);
   const [errors, setErrors] = useState<string[]>([]);
   const [hostGenomes, setHostGenomes] = useState<HostGenome[]>([]);
   const [selectedHost, setSelectedHost] = useState<string>('');
@@ -161,18 +165,26 @@ const SubmitPipeline: React.FC<SubmitPipelineProps> = ({ setCurrentPage, setGlob
     setIsSubmitting(true);
     setStatus('uploading');
     setErrors([]);
+    setProgress(0);
+    setUploaded(null);
 
-    for (let i = 0; i <= 100; i += 10) {
-      setProgress(i);
-      await new Promise((resolve) => setTimeout(resolve, 80));
-    }
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const uploadOpts = {
+      signal: controller.signal,
+      onProgress: (p: { loaded: number; total: number }) => {
+        setUploaded(p);
+        setProgress(p.total > 0 ? Math.round((p.loaded / p.total) * 100) : 0);
+        if (p.loaded >= p.total) setStatus('submitting');
+      },
+    };
 
     try {
       let result;
       if (readMode === 'paired' && fileR1 && fileR2) {
-        result = await api.submitPipelinePaired(fileR1, fileR2, parameters);
+        result = await api.submitPipelinePaired(fileR1, fileR2, parameters, uploadOpts);
       } else if (singleFile) {
-        result = await api.submitPipeline(singleFile, parameters);
+        result = await api.submitPipeline(singleFile, parameters, uploadOpts);
       } else {
         throw new Error(t('submit.err.noFiles'));
       }
@@ -183,12 +195,22 @@ const SubmitPipeline: React.FC<SubmitPipelineProps> = ({ setCurrentPage, setGlob
 
       setTimeout(() => setCurrentPage('monitor'), 2000);
     } catch (error: any) {
-      setStatus('error');
-      // Backend `detail` passes through as-is (English by design).
-      setErrors([error.message || t('submit.err.failed')]);
+      if (error instanceof UploadAborted) {
+        setStatus(null);
+        setErrors([]);
+      } else {
+        setStatus('error');
+        // Backend `detail` passes through as-is (English by design).
+        setErrors([error.message || t('submit.err.failed')]);
+      }
     } finally {
+      abortRef.current = null;
       setIsSubmitting(false);
     }
+  };
+
+  const handleCancel = () => {
+    abortRef.current?.abort();
   };
 
   const modeButtonClass = (active: boolean) =>
@@ -275,16 +297,37 @@ const SubmitPipeline: React.FC<SubmitPipelineProps> = ({ setCurrentPage, setGlob
 
             {/* ── Progress ───────────────────────────────────────── */}
             {isSubmitting && (
-              <ProgressBar
-                progress={progress}
-                label={
-                  status === 'uploading'
-                    ? t('submit.uploading', {
-                        what: t(readMode === 'paired' ? 'submit.uploading.twoFiles' : 'submit.uploading.oneFile'),
-                      })
-                    : t('submit.submitting')
-                }
-              />
+              <div className="space-y-2">
+                <ProgressBar
+                  progress={progress}
+                  label={
+                    status === 'uploading'
+                      ? t('submit.uploading', {
+                          what: t(readMode === 'paired' ? 'submit.uploading.twoFiles' : 'submit.uploading.oneFile'),
+                        })
+                      : t('submit.submitting')
+                  }
+                />
+                <div className="flex items-center justify-between text-xs text-gray-500">
+                  <span>
+                    {uploaded
+                      ? t('submit.uploadedBytes', {
+                          loaded: formatBytes(uploaded.loaded, 1),
+                          total: formatBytes(uploaded.total, 1),
+                        })
+                      : ''}
+                  </span>
+                  {status === 'uploading' && (
+                    <button
+                      type="button"
+                      onClick={handleCancel}
+                      className="text-red-600 hover:text-red-700 underline"
+                    >
+                      {t('submit.cancelUpload')}
+                    </button>
+                  )}
+                </div>
+              </div>
             )}
 
             {/* ── Success ────────────────────────────────────────── */}

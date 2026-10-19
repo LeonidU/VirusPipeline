@@ -176,10 +176,11 @@ services:
       dockerfile: Dockerfile
     container_name: pipeline_frontend
     environment:
-      # Single upload limit for the whole stack, defined in the root .env.
-      # nginx derives client_max_body_size from it at container start
-      # (frontend/docker-entrypoint.d/10-upload-limit.envsh).
-      MAX_UPLOAD_SIZE: "${MAX_UPLOAD_SIZE:?set MAX_UPLOAD_SIZE in .env, e.g. 500 MB}"
+      # Part size of the chunked upload API (same value the backend uses, from
+      # the root .env; default 64 MB). nginx derives client_max_body_size from
+      # it at container start (frontend/docker-entrypoint.d/10-upload-limit.envsh).
+      # The per-file limit MAX_UPLOAD_SIZE is enforced by the backend only.
+      UPLOAD_CHUNK_SIZE: "${UPLOAD_CHUNK_SIZE:-64 MB}"
     ports:
       - "80:80"
       - "443:443"

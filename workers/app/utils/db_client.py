@@ -263,6 +263,7 @@ class DBClient:
                     "status": job.status,
                     "completed_at": (job.completed_at or job.created_at),
                     "output_file_path": job.output_file_path,
+                    "input_data": job.input_data or {},
                 }
                 for job in jobs
             ]

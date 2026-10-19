@@ -77,6 +77,8 @@ export const en = {
   'submit.uploading.oneFile': 'file',
   'submit.uploading.twoFiles': '2 files',
   'submit.submitting': 'Submitting to pipeline...',
+  'submit.uploadedBytes': '{loaded} of {total}',
+  'submit.cancelUpload': 'Cancel upload',
   'submit.success': 'Pipeline submitted successfully!',
   'submit.taskId': 'Task ID: {id}',
   'submit.fixFollowing': 'Please fix the following:',

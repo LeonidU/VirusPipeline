@@ -18,7 +18,7 @@ COPY --from=builder /app/dist /usr/share/nginx/html
 COPY nginx.conf.template /etc/nginx/templates/default.conf.template
 ENV NGINX_ENVSUBST_FILTER="^NGINX_"
 
-# Derives NGINX_CLIENT_MAX_BODY_SIZE from MAX_UPLOAD_SIZE (project-root .env,
+# Derives NGINX_CLIENT_MAX_BODY_SIZE from UPLOAD_CHUNK_SIZE (project-root .env,
 # passed through docker-compose). Runs before 20-envsubst-on-templates.sh.
 COPY docker-entrypoint.d/10-upload-limit.envsh /docker-entrypoint.d/10-upload-limit.envsh
 RUN chmod +x /docker-entrypoint.d/10-upload-limit.envsh

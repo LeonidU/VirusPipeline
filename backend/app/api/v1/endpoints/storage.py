@@ -472,40 +472,47 @@ async def cleanup_failed_jobs(
     job_ids = [j.job_id for j in jobs_to_delete]
     details.append(f"Found {len(job_ids)} non-completed jobs")
 
-    buckets_to_clean = [
-        settings.MINIO_INPUT_BUCKET,
-        settings.MINIO_OUTPUT_BUCKET,
-    ]
+    # (bucket, prefix) pairs per job. Besides the legacy <job_id>/ folders, files
+    # that came in through the chunked upload API live under
+    # uploads/<upload_id>/ in the input bucket (see input_data.files[].path).
+    targets: List[tuple] = []
+    for j in jobs_to_delete:
+        for bucket in (settings.MINIO_INPUT_BUCKET, settings.MINIO_OUTPUT_BUCKET):
+            targets.append((bucket, f"{j.job_id}/"))
+        for f in ((j.input_data or {}).get("files") or []):
+            parts = ((f or {}).get("path") or "").split("/")
+            if len(parts) == 3 and parts[0] == "uploads" and parts[1]:
+                targets.append((settings.MINIO_INPUT_BUCKET, f"{parts[0]}/{parts[1]}/"))
 
-    for bucket in buckets_to_clean:
+    for bucket, prefix in targets:
         try:
             if not client.bucket_exists(bucket):
                 continue
         except Exception:
             continue
 
-        for job_id in job_ids:
-            try:
-                objects = list(client.list_objects(bucket, prefix=f"{job_id}/", recursive=True))
-                if not objects:
-                    continue
+        label = f"{bucket}/{prefix}"
+        try:
+            objects = list(client.list_objects(bucket, prefix=prefix, recursive=True))
+            if not objects:
+                continue
 
-                if not dry_run:
-                    errors = list(client.remove_objects(
-                        bucket,
-                        [DeleteObject(obj.object_name) for obj in objects],
-                    ))
-                    if errors:
-                        details.append(f"Errors in {bucket}/{job_id}/: {errors}")
+            if not dry_run:
+                errors = list(client.remove_objects(
+                    bucket,
+                    [DeleteObject(obj.object_name) for obj in objects],
+                ))
+                if errors:
+                    details.append(f"Errors in {label}: {errors}")
 
-                deleted_objects += len(objects)
-                deleted_folders += 1
-                details.append(
-                    f"{'Would delete' if dry_run else 'Deleted'} "
-                    f"{len(objects)} objects in {bucket}/{job_id}/"
-                )
-            except Exception as e:
-                details.append(f"Error on {bucket}/{job_id}: {e}")
+            deleted_objects += len(objects)
+            deleted_folders += 1
+            details.append(
+                f"{'Would delete' if dry_run else 'Deleted'} "
+                f"{len(objects)} objects in {label}"
+            )
+        except Exception as e:
+            details.append(f"Error on {label}: {e}")
 
     deleted_jobs_count = len(jobs_to_delete)
     if not dry_run:

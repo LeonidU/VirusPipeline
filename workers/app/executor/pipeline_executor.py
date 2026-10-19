@@ -115,16 +115,18 @@ class PipelineExecutor:
             # so input_file is a LOCAL path (e.g. /tmp/job_JOB-xxx/file.gz).
             if input_file:
                 input_file_path = Path(input_file)
+                # The downloaded files are temporary (pipeline_task removes the
+                # temp dir afterwards, ignore_errors=True), so MOVE them instead
+                # of copying: with multi-GB FASTQ pairs a copy doubles the disk
+                # footprint of every job for nothing.
                 if input_file_path.is_file():
-                    # Already a local file — just copy it
                     local_input = input_dir / input_file_path.name
-                    shutil.copy2(str(input_file_path), str(local_input))
-                    self._log(logs, f"Copied local input: {input_file_path.name}")
+                    shutil.move(str(input_file_path), str(local_input))
+                    self._log(logs, f"Moved local input: {input_file_path.name}")
                 elif input_file_path.is_dir():
-                    # A directory of files — copy contents
                     for f in input_file_path.iterdir():
-                        shutil.copy2(str(f), str(input_dir / f.name))
-                    self._log(logs, f"Copied input directory: {input_file_path}")
+                        shutil.move(str(f), str(input_dir / f.name))
+                    self._log(logs, f"Moved input directory contents: {input_file_path}")
                 else:
                     # Fallback: treat as MinIO object name and download
                     try:

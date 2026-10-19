@@ -4,19 +4,19 @@ Pipeline submission and management endpoints.
 """
 
 import logging
-import json
 import os
 import glob
 import uuid
-from typing import List, Optional
-from io import BytesIO
-from fastapi import APIRouter, Depends, HTTPException, status, Request, UploadFile, File, Form
+from typing import Any, Dict, List, Optional
+from fastapi import APIRouter, Depends, HTTPException, status, Request
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 from app.db.session import get_db
 from app.services.job_service import JobService
-from app.services.storage_service import get_storage_service, StorageService
 from app.schemas.pipeline import PipelineSubmit, PipelineResponse, SubmitResponse, ApiResponseWrapper
 from app.models.job import JobPriority, JobStatus
+from app.models.upload_session import UploadStatus
+from app.services.upload_service import UploadService, UploadError
 from app.core.exceptions import PipelineNotFoundException
 from app.core.config import settings
 from app.core.auth import get_current_user
@@ -26,26 +26,26 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 
 
-def validate_file_extension(filename: str) -> bool:
-    """Validate if file extension is allowed"""
-    if not filename or '.' not in filename:
-        return False
-    extension = filename.rsplit('.', 1)[1].lower()
-    return extension in settings.ALLOWED_EXTENSIONS
+class SubmitFile(BaseModel):
+    upload_id: str = Field(..., description="Completed upload session id (POST /uploads ... /complete)")
+    role: str = Field("single", description="'single' | 'R1' | 'R2'")
+
+    @field_validator("role")
+    @classmethod
+    def normalize_role(cls, v: str) -> str:
+        v = (v or "single").strip()
+        if v.lower() == "single":
+            return "single"
+        if v.upper() in ("R1", "R2"):
+            return v.upper()
+        raise ValueError("role must be 'single', 'R1' or 'R2'")
 
 
-def ensure_within_upload_limit(upload: UploadFile, label: str) -> None:
-    """
-    Reject an upload that exceeds settings.MAX_UPLOAD_SIZE (per file).
-
-    Starlette already knows the size after parsing the multipart body
-    (UploadFile.size), so this check runs before the file is read into memory.
-    """
-    if upload.size is not None and upload.size > settings.MAX_UPLOAD_SIZE:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail=f"{label} file too large. Maximum: {settings.MAX_UPLOAD_SIZE_HUMAN}",
-        )
+class SubmitRequest(BaseModel):
+    files: List[SubmitFile] = Field(..., min_length=1, max_length=2)
+    parameters: Dict[str, Any] = Field(default_factory=dict)
+    pipeline_type: str = Field(default="virus_identification")
+    priority: int = Field(default=2, description="Job priority (1=LOW, 2=NORMAL, 3=HIGH, 4=CRITICAL)")
 
 
 @router.get("/limits")
@@ -59,145 +59,119 @@ async def get_upload_limits():
     return {
         "max_upload_size": settings.MAX_UPLOAD_SIZE,
         "max_upload_size_human": settings.MAX_UPLOAD_SIZE_HUMAN,
+        "chunk_size": settings.UPLOAD_CHUNK_SIZE,
         "allowed_extensions": settings.ALLOWED_EXTENSIONS,
     }
 
 
 @router.post("/submit")
 async def submit_pipeline(
+    body: SubmitRequest,
     request: Request,
-    file: UploadFile = File(..., description="Input file (FASTA/FASTQ) — R1 for paired-end"),
-    file_r2: Optional[UploadFile] = File(None, description="Reverse reads (R2) for paired-end"),
-    parameters: str = Form(default="{}", description="Pipeline parameters as JSON string"),
-    pipeline_type: str = Form(default="virus_identification", description="Pipeline type"),
-    priority: int = Form(default=2, description="Job priority (1-4)"),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
     """
-    Submit a new pipeline for execution with file upload.
+    Submit a new pipeline run over files that were already uploaded through
+    the chunked upload API (POST /uploads, PUT parts, POST complete).
 
-    Accepts multipart form data with:
-    - file: The input file (FASTA/FASTQ format) — R1 for paired-end
-    - file_r2: (Optional) Reverse reads file (R2) for paired-end
-    - parameters: JSON string with pipeline parameters
-    - pipeline_type: Type of pipeline to execute
-    - priority: Job priority level (1=LOW, 2=NORMAL, 3=HIGH, 4=CRITICAL)
+    JSON body:
+    - files: one entry {upload_id, role: "single"} or two entries with roles
+      "R1" and "R2" for paired-end reads
+    - parameters: pipeline parameters
+    - pipeline_type, priority
+
+    The file bytes never pass through this endpoint: it only validates the
+    sessions, records their object paths in the job and marks them attached.
     """
     try:
-        # ── Validate R1 file ────────────────────────────────────────────
-        if not validate_file_extension(file.filename):
+        # ── Resolve roles ───────────────────────────────────────────────
+        roles = [f.role for f in body.files]
+        if len(body.files) == 1 and roles != ["single"]:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Invalid file type for R1. Allowed: {', '.join(settings.ALLOWED_EXTENSIONS)}",
+                detail="A single file must have role 'single'; paired-end needs both R1 and R2",
             )
-
-        ensure_within_upload_limit(file, "R1")
-
-        # Check R2 before reading R1 into memory, so an oversized R2 is
-        # rejected without first buffering a full R1.
-        if file_r2 and file_r2.filename:
-            if not validate_file_extension(file_r2.filename):
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Invalid file type for R2. Allowed: {', '.join(settings.ALLOWED_EXTENSIONS)}",
-                )
-            ensure_within_upload_limit(file_r2, "R2")
-
-        file_content = await file.read()
-        if len(file_content) > settings.MAX_UPLOAD_SIZE:
-            raise HTTPException(
-                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                detail=f"R1 file too large. Maximum: {settings.MAX_UPLOAD_SIZE_HUMAN}",
-            )
-
-        # ── Read R2 file (if provided) ──────────────────────────────────
-        file_r2_content = None
-        if file_r2 and file_r2.filename:
-            file_r2_content = await file_r2.read()
-            if len(file_r2_content) > settings.MAX_UPLOAD_SIZE:
-                raise HTTPException(
-                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                    detail=f"R2 file too large. Maximum: {settings.MAX_UPLOAD_SIZE_HUMAN}",
-                )
-
-        # ── Parse parameters ────────────────────────────────────────────
-        try:
-            params_dict = json.loads(parameters) if parameters else {}
-        except json.JSONDecodeError:
+        if len(body.files) == 2 and sorted(roles) != ["R1", "R2"]:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid JSON in parameters field",
+                detail="Paired-end submission needs exactly one R1 and one R2 file",
             )
+        is_paired = len(body.files) == 2
+        ordered = sorted(body.files, key=lambda f: {"single": 0, "R1": 0, "R2": 1}[f.role])
+
+        # ── Resolve upload sessions (must be this user's and completed) ───
+        upload_service = UploadService(db)
+        sessions = []
+        for f in ordered:
+            try:
+                sessions.append(upload_service.get_session(f.upload_id, user_id=current_user.id))
+            except UploadError as e:
+                raise HTTPException(status_code=e.status_code, detail=e.detail)
+        if is_paired and sessions[0].id == sessions[1].id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="R1 and R2 refer to the same upload",
+            )
+        for sess, f in zip(sessions, ordered):
+            if sess.status != UploadStatus.COMPLETED:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"Upload {sess.id} ({f.role}, {sess.filename}) is {sess.status.value}; "
+                        f"it must be completed before submitting"
+                    ),
+                )
 
         # ── Priority ────────────────────────────────────────────────────
         try:
-            priority_enum = JobPriority(priority)
+            priority_enum = JobPriority(body.priority)
         except ValueError:
             priority_enum = JobPriority.NORMAL
 
         # ── Generate job ID ─────────────────────────────────────────────
         job_id = f"JOB-{uuid.uuid4().hex[:12].upper()}"
 
-        # ── Upload R1 to MinIO ──────────────────────────────────────────
-        storage_service = get_storage_service()
-        r1_data = BytesIO(file_content)
-        input_file_path = storage_service.upload_input_file(
-            file_data=r1_data,
-            filename=file.filename,
-            job_id=job_id,
-            content_type=file.content_type,
-        )
-
-        # ── Upload R2 to MinIO (if provided) ────────────────────────────
-        input_file_r2_path = None
-        if file_r2_content:
-            r2_data = BytesIO(file_r2_content)
-            input_file_r2_path = storage_service.upload_input_file(
-                file_data=r2_data,
-                filename=file_r2.filename,
-                job_id=job_id,
-                content_type=file_r2.content_type,
-            )
-
         # ── Client IP ───────────────────────────────────────────────────
         client_ip = request.client.host if request.client else None
 
-        # ── Build input_data with all file info ─────────────────────────
-        is_paired = input_file_r2_path is not None
+        # ── Build input_data (same shape the worker already reads) ──────
+        r1 = sessions[0]
         input_data = {
-            "filename": file.filename,
-            "file_size": len(file_content),
-            "content_type": file.content_type,
+            "filename": r1.filename,
+            "file_size": r1.size,
+            "content_type": r1.content_type,
             "is_paired": is_paired,
         }
-
-        # Store all files for the worker to download
         files_list = [
-            {"path": input_file_path, "filename": file.filename, "role": "R1"},
+            {"path": r1.object_name, "filename": r1.filename, "role": "R1", "upload_id": r1.id},
         ]
         if is_paired:
-            input_data["filename_r2"] = file_r2.filename
-            input_data["file_size_r2"] = len(file_r2_content)
+            r2 = sessions[1]
+            input_data["filename_r2"] = r2.filename
+            input_data["file_size_r2"] = r2.size
             files_list.append(
-                {"path": input_file_r2_path, "filename": file_r2.filename, "role": "R2"}
+                {"path": r2.object_name, "filename": r2.filename, "role": "R2", "upload_id": r2.id}
             )
-
         input_data["files"] = files_list
 
         # ── Create job ──────────────────────────────────────────────────
         job_service = JobService(db)
         job = job_service.create_job(
             job_id=job_id,
-            pipeline_type=pipeline_type,
-            pipeline_name=f"{pipeline_type.replace('_', ' ').title()} Pipeline",
-            parameters=params_dict,
+            pipeline_type=body.pipeline_type,
+            pipeline_name=f"{body.pipeline_type.replace('_', ' ').title()} Pipeline",
+            parameters=body.parameters,
             input_data=input_data,
             priority=priority_enum,
             submitted_by=current_user.username,
             source_ip=client_ip,
-            input_file_path=input_file_path,
+            input_file_path=r1.object_name,
         )
+
+        # The job row exists now, so the sessions can reference it (FK).
+        for sess in sessions:
+            upload_service.attach_to_job(sess, job_id)
 
         # ── Submit to Celery queue ──────────────────────────────────────
         job_service.queue_job(job)
@@ -205,8 +179,8 @@ async def submit_pipeline(
         logger.info(
             f"Pipeline submitted: {job_id} "
             f"({'paired' if is_paired else 'single'}, "
-            f"R1={file.filename}"
-            f"{', R2=' + file_r2.filename if is_paired else ''})"
+            f"R1={r1.filename}"
+            f"{', R2=' + sessions[1].filename if is_paired else ''})"
         )
 
         return {
@@ -231,7 +205,8 @@ async def submit_pipeline(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Internal error: {str(e)}",
         )
-    
+
+
 @router.get("/host-genomes")
 async def list_host_genomes(
     current_user: User = Depends(get_current_user),

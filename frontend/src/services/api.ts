@@ -6,57 +6,8 @@
  * a relative URL.  No hardcoded IPs or hostnames needed.
  */
 
-import axios, { AxiosInstance } from 'axios';
-
-// ── API Base URL ───────────────────────────────────────────────
-// Priority:
-//   1. VITE_API_URL env var (if set at build time)
-//   2. Relative URL "/api/v1" (works with nginx proxy on any host)
-function getApiBaseUrl(): string {
-  // Build-time env var override
-  if (typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_URL) {
-    const url = import.meta.env.VITE_API_URL;
-    // Ensure it ends with /api/v1
-    return url.endsWith('/api/v1') ? url : `${url}/api/v1`;
-  }
-
-  // Dev server on port 3000 (Vite proxy handles /api)
-  // Production nginx handles /api proxy
-  // Both cases: use relative URL
-  return '/api/v1';
-}
-
-const API_BASE_URL = getApiBaseUrl();
-
-// Create axios instance
-const axiosInstance: AxiosInstance = axios.create({
-  baseURL: API_BASE_URL,
-  timeout: 60000,
-  headers: {
-    'Content-Type': 'application/json',
-  },
-});
-
-axiosInstance.interceptors.request.use((config) => {
-  const token = localStorage.getItem('authToken');
-  if (token) {
-    config.headers = config.headers || {};
-    (config.headers as any).Authorization = `Bearer ${token}`;
-  }
-  return config;
-});
-
-axiosInstance.interceptors.response.use(
-  (response) => response,
-  (error) => {
-    if (error?.response?.status === 401) {
-      localStorage.removeItem('authToken');
-      localStorage.removeItem('user');
-      window.location.reload();
-    }
-    return Promise.reject(error);
-  }
-);
+import axiosInstance from './axiosClient';
+import { uploadFileChunked, UploadOptions } from './upload';
 
 // Types
 export interface PipelineParameters {
@@ -129,6 +80,8 @@ export interface UploadLimits {
   maxUploadSize: number;
   /** The same limit, formatted for display, e.g. "500 MB" */
   maxUploadSizeHuman: string;
+  /** Part size used by the chunked upload API, bytes */
+  chunkSize: number;
   allowedExtensions: string[];
 }
 
@@ -138,6 +91,7 @@ export async function getUploadLimits(): Promise<UploadLimits> {
   return {
     maxUploadSize: d.max_upload_size,
     maxUploadSizeHuman: d.max_upload_size_human,
+    chunkSize: d.chunk_size,
     allowedExtensions: d.allowed_extensions,
   };
 }
@@ -145,61 +99,73 @@ export async function getUploadLimits(): Promise<UploadLimits> {
 // Pipeline Functions
 // ============================================================
 
+/** Role of an uploaded file in a submission. */
+export type SubmitRole = 'single' | 'R1' | 'R2';
+
+export interface SubmitFileRef {
+  upload_id: string;
+  role: SubmitRole;
+}
+
 /**
- * Submit a pipeline job with file upload
+ * Submit a pipeline job over files already uploaded through the chunked
+ * upload API (see services/upload.ts). Plain JSON — no file bytes here.
  */
-export async function submitPipeline(
-  file: File,
+export async function submitPipelineUploaded(
+  files: SubmitFileRef[],
   parameters: PipelineParameters = {}
 ): Promise<SubmitResponse> {
-  const formData = new FormData();
-  formData.append('file', file);
-  formData.append('parameters', JSON.stringify(parameters));
-  formData.append('pipeline_type', parameters.pipeline_type || 'virus_identification');
-  formData.append('priority', String(parameters.priority || 2));
-
-  const response = await axiosInstance.post('/pipeline/submit', formData, {
-    headers: {
-      'Content-Type': 'multipart/form-data',
-    },
-    timeout: 120000,
+  const { pipeline_type, priority, ...rest } = parameters;
+  const response = await axiosInstance.post('/pipeline/submit', {
+    files,
+    parameters: rest,
+    pipeline_type: pipeline_type || (files.length > 1 ? 'virus_annotation' : 'virus_identification'),
+    priority: priority || 2,
   });
 
   // Handle wrapped response format
   if (response.data.success && response.data.data) {
     return response.data.data;
   }
-  
   return response.data;
 }
 
 /**
- * Submit a pipeline job with paired-end FASTQ files (R1 + R2)
+ * Upload one file in chunks, then submit it.
+ * `opts.onProgress` reports upload bytes; `opts.signal` cancels the upload.
+ */
+export async function submitPipeline(
+  file: File,
+  parameters: PipelineParameters = {},
+  opts: UploadOptions = {}
+): Promise<SubmitResponse> {
+  const uploadId = await uploadFileChunked(file, opts);
+  return submitPipelineUploaded([{ upload_id: uploadId, role: 'single' }], parameters);
+}
+
+/**
+ * Upload paired-end FASTQ files (R1 + R2) in chunks, then submit them.
+ * Files go up one after the other; `onProgress` covers both (total = R1 + R2).
  */
 export async function submitPipelinePaired(
   fileR1: File,
   fileR2: File,
-  parameters: PipelineParameters = {}
+  parameters: PipelineParameters = {},
+  opts: UploadOptions = {}
 ): Promise<SubmitResponse> {
-  const formData = new FormData();
-  formData.append('file', fileR1);
-  formData.append('file_r2', fileR2);
-  formData.append('parameters', JSON.stringify(parameters));
-  formData.append('pipeline_type', parameters.pipeline_type || 'virus_annotation');
-  formData.append('priority', String(parameters.priority || 2));
-
-  const response = await axiosInstance.post('/pipeline/submit', formData, {
-    headers: {
-      'Content-Type': 'multipart/form-data',
-    },
-    timeout: 120000,
+  const total = fileR1.size + fileR2.size;
+  const r1Id = await uploadFileChunked(fileR1, {
+    ...opts,
+    onProgress: (p) => opts.onProgress?.({ loaded: p.loaded, total }),
   });
-
-  if (response.data.success && response.data.data) {
-    return response.data.data;
-  }
-
-  return response.data;
+  const r2Id = await uploadFileChunked(fileR2, {
+    ...opts,
+    onProgress: (p) => opts.onProgress?.({ loaded: fileR1.size + p.loaded, total }),
+  });
+  return submitPipelineUploaded(
+    [{ upload_id: r1Id, role: 'R1' }, { upload_id: r2Id, role: 'R2' }],
+    parameters
+  );
 }
 
 /**
@@ -307,6 +273,7 @@ const api = {
   // Pipeline
   submitPipeline,
   submitPipelinePaired,
+  submitPipelineUploaded,
   getPipelineTypes,
   getUploadLimits,
 

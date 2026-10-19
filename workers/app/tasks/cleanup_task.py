@@ -5,7 +5,8 @@ Scheduled daily by celery beat (see CeleryConfig.beat_schedule). For every
 finished job (COMPLETED / FAILED / CANCELLED) that ended more than
 CLEANUP_RETENTION_DAYS ago it removes
 
-  * the uploaded input files        (<input bucket>/<job_id>/...)
+  * the uploaded input files        (<input bucket>/uploads/<upload_id>/..., listed in
+                                     job.input_data.files[]; legacy jobs: <input bucket>/<job_id>/...)
   * the results JSON                (<output bucket>/<job_id>/...)
   * the pipeline output archive etc (<data bucket>/outputs/<job_id>/...)
   * execution logs                  (<logs bucket>/<job_id>/...)
@@ -46,12 +47,34 @@ def job_object_prefixes(job_id: str) -> List[tuple]:
     ]
 
 
-def delete_job_objects(job_id: str) -> int:
+def job_input_object_prefixes(input_data: Optional[Dict[str, Any]]) -> List[str]:
+    """
+    Prefixes in the input bucket holding the job's uploaded files.
+
+    Files that came in through the chunked upload API live under
+    uploads/<upload_id>/<filename> (recorded in input_data.files[].path), not
+    under the job id, so they have to be deleted by path. Only that prefix is
+    accepted: a malformed path must never turn into a wide delete.
+    """
+    prefixes: List[str] = []
+    for f in (input_data or {}).get("files", []) or []:
+        path = (f or {}).get("path") or ""
+        parts = path.split("/")
+        if len(parts) == 3 and parts[0] == "uploads" and parts[1]:
+            prefix = f"{parts[0]}/{parts[1]}/"
+            if prefix not in prefixes:
+                prefixes.append(prefix)
+    return prefixes
+
+
+def delete_job_objects(job_id: str, input_data: Optional[Dict[str, Any]] = None) -> int:
     """Remove every stored object of a job. Returns the number of objects deleted."""
     storage = get_storage_client()
     removed = 0
     for bucket, prefix in job_object_prefixes(job_id):
         removed += storage.delete_prefix(prefix, bucket=bucket)
+    for prefix in job_input_object_prefixes(input_data):
+        removed += storage.delete_prefix(prefix, bucket=settings.input_bucket)
     return removed
 
 
@@ -100,7 +123,7 @@ def cleanup_old_jobs(days: Optional[int] = None, vacuum: bool = True) -> Dict[st
     for job in old_jobs:
         job_id = job["job_id"]
         try:
-            summary["objects_deleted"] += delete_job_objects(job_id)
+            summary["objects_deleted"] += delete_job_objects(job_id, job.get("input_data"))
             # the record goes last: if deleting objects failed we retry next day
             db_client.delete_job(job_id)
             summary["jobs_deleted"] += 1

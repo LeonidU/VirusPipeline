@@ -13,6 +13,7 @@ from app.api.v1.endpoints.results import router as results_router
 from app.api.v1.endpoints.storage import router as storage_router
 from app.api.v1.endpoints.auth import router as auth_router
 from app.api.v1.endpoints.users import router as users_router
+from app.api.v1.endpoints.uploads import router as uploads_router
 
 api_router = APIRouter()
 
@@ -24,6 +25,9 @@ api_router.include_router(users_router)
 
 # Pipeline endpoints: /api/v1/pipeline/...
 api_router.include_router(pipeline_router, prefix="/pipeline")
+
+# Chunked uploads of pipeline input files
+api_router.include_router(uploads_router, prefix="/uploads", tags=["uploads"])
 
 # Jobs endpoints: /api/v1/jobs/...
 api_router.include_router(jobs_router)

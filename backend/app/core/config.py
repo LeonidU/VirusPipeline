@@ -114,6 +114,26 @@ class Settings(BaseSettings):
         """The limit as shown in error messages and the UI, e.g. "500 MB"."""
         return format_size(self.MAX_UPLOAD_SIZE)
 
+    # Chunked uploads: the client sends each file as parts of this size (one
+    # PUT per part), the server stores them as an S3 multipart upload. Part
+    # requests are what nginx's client_max_body_size has to admit, so the
+    # frontend container derives that limit from the same variable. Minimum
+    # 5 MB (S3 multipart rule); the default keeps a 3 GB file at ~48 parts.
+    UPLOAD_CHUNK_SIZE: int = 64 * 1024 * 1024  # 64 MB
+    # Key prefix in MINIO_INPUT_BUCKET for files uploaded through sessions.
+    UPLOAD_OBJECT_PREFIX: str = "uploads"
+    # Sessions still pending, or completed but never attached to a job, are
+    # removed after this long (multipart upload aborted / object deleted).
+    UPLOAD_SESSION_MAX_AGE_HOURS: int = 24
+
+    @field_validator("UPLOAD_CHUNK_SIZE", mode="before")
+    @classmethod
+    def parse_upload_chunk_size(cls, v):
+        size = parse_size(v)
+        if size < 5 * 1024 * 1024:
+            raise ValueError("UPLOAD_CHUNK_SIZE must be at least 5 MB (S3 multipart minimum part size)")
+        return size
+
     ALLOWED_EXTENSIONS: List[str] = [
         "fasta", "fa", "fna", "ffn", "faa", "frn",  # FASTA formats
         "fastq", "fq",  # FASTQ formats

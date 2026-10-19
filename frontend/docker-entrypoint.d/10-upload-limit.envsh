@@ -2,25 +2,26 @@
 # frontend/docker-entrypoint.d/10-upload-limit.envsh
 #
 # Sourced by the nginx image entrypoint before 20-envsubst-on-templates.sh.
-# Derives NGINX_CLIENT_MAX_BODY_SIZE from MAX_UPLOAD_SIZE, the single upload
-# limit configured in the project-root .env and passed in by docker-compose.
+# Derives NGINX_CLIENT_MAX_BODY_SIZE from UPLOAD_CHUNK_SIZE (project-root
+# .env, passed in by docker-compose).
 #
-# MAX_UPLOAD_SIZE is a per-file limit ("500 MB", "3 GB", "1.5 GiB" or bytes;
-# binary units, same as the backend parser in app/core/filesize.py). The
-# current /pipeline/submit endpoint sends R1 and R2 in ONE multipart request,
-# so the request-body limit nginx enforces is 2 x MAX_UPLOAD_SIZE plus a small
-# allowance for form fields and multipart boundaries.
+# Files are uploaded in parts of UPLOAD_CHUNK_SIZE bytes, one request each
+# (PUT /api/v1/uploads/{id}/parts/{n}), so the largest request body nginx has
+# to admit is one part plus a little slack. The per-file limit
+# (MAX_UPLOAD_SIZE) is enforced by the backend and never reaches nginx.
+# Same size syntax as the backend parser (app/core/filesize.py): "64 MB",
+# "128MiB" or bytes; binary units.
 
 set -e
 
-_raw="${MAX_UPLOAD_SIZE:-100 MB}"
+_raw="${UPLOAD_CHUNK_SIZE:-64 MB}"
 
 # Split "<number><unit>" — tolerate spaces and lowercase, allow one decimal.
 _num=$(printf '%s' "$_raw" | sed -n 's/^[[:space:]]*\([0-9][0-9]*\(\.[0-9]*\)\{0,1\}\)[[:space:]]*\([A-Za-z]*\)[[:space:]]*$/\1/p')
 _unit=$(printf '%s' "$_raw" | sed -n 's/^[[:space:]]*\([0-9][0-9]*\(\.[0-9]*\)\{0,1\}\)[[:space:]]*\([A-Za-z]*\)[[:space:]]*$/\3/p' | tr '[:lower:]' '[:upper:]')
 
 if [ -z "$_num" ]; then
-    echo "10-upload-limit.envsh: cannot parse MAX_UPLOAD_SIZE='$_raw' (expected e.g. '500 MB')" >&2
+    echo "10-upload-limit.envsh: cannot parse UPLOAD_CHUNK_SIZE='$_raw' (expected e.g. '64 MB')" >&2
     exit 1
 fi
 
@@ -31,16 +32,16 @@ case "$_unit" in
     G|GB|GIB)    _mult=1073741824 ;;
     T|TB|TIB)    _mult=1099511627776 ;;
     *)
-        echo "10-upload-limit.envsh: unknown unit '$_unit' in MAX_UPLOAD_SIZE='$_raw' (use B, KB, MB, GB, TB)" >&2
+        echo "10-upload-limit.envsh: unknown unit '$_unit' in UPLOAD_CHUNK_SIZE='$_raw' (use B, KB, MB, GB, TB)" >&2
         exit 1 ;;
 esac
 
 # awk handles the optional decimal part; result is whole bytes.
 _bytes=$(awk -v n="$_num" -v m="$_mult" 'BEGIN { printf "%.0f", n * m }')
 
-# Two files per request + 16 MiB for the rest of the form.
-_slack=16777216
-NGINX_CLIENT_MAX_BODY_SIZE=$(awk -v b="$_bytes" -v s="$_slack" 'BEGIN { printf "%.0f", 2 * b + s }')
+# One part per request + 1 MiB slack (JSON bodies of the other endpoints are tiny).
+_slack=1048576
+NGINX_CLIENT_MAX_BODY_SIZE=$(awk -v b="$_bytes" -v s="$_slack" 'BEGIN { printf "%.0f", b + s }')
 export NGINX_CLIENT_MAX_BODY_SIZE
 
-echo "10-upload-limit.envsh: MAX_UPLOAD_SIZE='$_raw' -> $_bytes bytes per file; client_max_body_size=$NGINX_CLIENT_MAX_BODY_SIZE"
+echo "10-upload-limit.envsh: UPLOAD_CHUNK_SIZE='$_raw' -> $_bytes bytes per part; client_max_body_size=$NGINX_CLIENT_MAX_BODY_SIZE"
