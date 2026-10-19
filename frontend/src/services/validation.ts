@@ -16,8 +16,9 @@ const VALID_DOUBLE_EXTENSIONS = [
   'tar.gz',
 ];
 
-// Max file size (500MB — compressed FASTQ files can be large)
-const MAX_FILE_SIZE = 500 * 1024 * 1024;
+// NOTE: there is deliberately no file-size constant here. The limit is
+// configured once in the project-root .env (MAX_UPLOAD_SIZE) and the UI
+// fetches it from GET /pipeline/limits — see hooks/useUploadLimits.ts.
 
 /**
  * Validate a task/job ID format
@@ -63,16 +64,16 @@ export function validateFileExtension(filename: string, allowedExtensions: strin
 }
 
 /**
- * Validate file size
+ * Validate file size against the server-provided limit (bytes).
  */
-export function validateFileSize(fileSize: number, maxSizeBytes: number = MAX_FILE_SIZE): boolean {
+export function validateFileSize(fileSize: number, maxSizeBytes: number): boolean {
   return fileSize > 0 && fileSize <= maxSizeBytes;
 }
 
 /**
  * Check if file size is valid (alias)
  */
-export function isValidFileSize(fileSize: number, maxSizeBytes: number = MAX_FILE_SIZE): boolean {
+export function isValidFileSize(fileSize: number, maxSizeBytes: number): boolean {
   return validateFileSize(fileSize, maxSizeBytes);
 }
 
@@ -92,9 +93,14 @@ export function isValidSequenceFile(filenameOrFile: string | File): boolean {
 }
 
 /**
- * Validate a File object for sequence upload
+ * Validate a File object for sequence upload.
+ * `maxSizeBytes` / `maxSizeHuman` come from GET /pipeline/limits.
  */
-export function validateSequenceFileObject(file: File): { valid: boolean; error?: string } {
+export function validateSequenceFileObject(
+  file: File,
+  maxSizeBytes: number,
+  maxSizeHuman: string,
+): { valid: boolean; error?: string } {
   if (!file) {
     return { valid: false, error: 'No file provided' };
   }
@@ -106,10 +112,10 @@ export function validateSequenceFileObject(file: File): { valid: boolean; error?
     };
   }
   
-  if (!isValidFileSize(file.size)) {
-    return { 
-      valid: false, 
-      error: `File too large. Maximum size: ${MAX_FILE_SIZE / (1024 * 1024)}MB` 
+  if (!isValidFileSize(file.size, maxSizeBytes)) {
+    return {
+      valid: false,
+      error: `File too large. Maximum size: ${maxSizeHuman}`,
     };
   }
   
@@ -196,7 +202,6 @@ export const validators = {
   // Constants
   SEQUENCE_EXTENSIONS,
   VALID_DOUBLE_EXTENSIONS,
-  MAX_FILE_SIZE,
 };
 
 export default validators;

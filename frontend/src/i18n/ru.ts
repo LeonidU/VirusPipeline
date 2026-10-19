@@ -102,6 +102,8 @@ export const ru: Record<TranslationKey, string> = {
   'submit.err.invalidType': 'Недопустимый тип файла',
   'submit.err.noFiles': 'Файлы не выбраны',
   'submit.err.failed': 'Не удалось отправить',
+  'submit.err.tooLarge': 'Файл «{name}» слишком большой ({size}). Максимум на файл: {max}',
+  'submit.maxSize': 'Максимальный размер файла: {max} (для парноконцевых ридов — на каждый файл)',
 
   // ---- file uploader ----
   'uploader.defaultLabel': 'Загрузите файл с ридами',

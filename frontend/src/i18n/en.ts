@@ -103,6 +103,8 @@ export const en = {
   'submit.err.invalidType': 'Invalid file type',
   'submit.err.noFiles': 'No files selected',
   'submit.err.failed': 'Submission failed',
+  'submit.err.tooLarge': 'File "{name}" is too large ({size}). Maximum per file: {max}',
+  'submit.maxSize': 'Maximum file size: {max} (per file for paired-end reads)',
 
   // ---- file uploader ----
   'uploader.defaultLabel': 'Upload Genome Sequence File',

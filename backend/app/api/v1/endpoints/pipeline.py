@@ -34,6 +34,35 @@ def validate_file_extension(filename: str) -> bool:
     return extension in settings.ALLOWED_EXTENSIONS
 
 
+def ensure_within_upload_limit(upload: UploadFile, label: str) -> None:
+    """
+    Reject an upload that exceeds settings.MAX_UPLOAD_SIZE (per file).
+
+    Starlette already knows the size after parsing the multipart body
+    (UploadFile.size), so this check runs before the file is read into memory.
+    """
+    if upload.size is not None and upload.size > settings.MAX_UPLOAD_SIZE:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"{label} file too large. Maximum: {settings.MAX_UPLOAD_SIZE_HUMAN}",
+        )
+
+
+@router.get("/limits")
+async def get_upload_limits():
+    """
+    Upload constraints the client should enforce before sending anything.
+
+    MAX_UPLOAD_SIZE is configured once in the project-root .env; the frontend
+    reads it from here instead of carrying its own copy.
+    """
+    return {
+        "max_upload_size": settings.MAX_UPLOAD_SIZE,
+        "max_upload_size_human": settings.MAX_UPLOAD_SIZE_HUMAN,
+        "allowed_extensions": settings.ALLOWED_EXTENSIONS,
+    }
+
+
 @router.post("/submit")
 async def submit_pipeline(
     request: Request,
@@ -63,27 +92,33 @@ async def submit_pipeline(
                 detail=f"Invalid file type for R1. Allowed: {', '.join(settings.ALLOWED_EXTENSIONS)}",
             )
 
-        file_content = await file.read()
-        if len(file_content) > settings.MAX_UPLOAD_SIZE:
-            raise HTTPException(
-                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                detail=f"R1 file too large. Maximum: {settings.MAX_UPLOAD_SIZE // (1024*1024)}MB",
-            )
+        ensure_within_upload_limit(file, "R1")
 
-        # ── Validate R2 file (if provided) ──────────────────────────────
-        file_r2_content = None
+        # Check R2 before reading R1 into memory, so an oversized R2 is
+        # rejected without first buffering a full R1.
         if file_r2 and file_r2.filename:
             if not validate_file_extension(file_r2.filename):
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=f"Invalid file type for R2. Allowed: {', '.join(settings.ALLOWED_EXTENSIONS)}",
                 )
+            ensure_within_upload_limit(file_r2, "R2")
 
+        file_content = await file.read()
+        if len(file_content) > settings.MAX_UPLOAD_SIZE:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"R1 file too large. Maximum: {settings.MAX_UPLOAD_SIZE_HUMAN}",
+            )
+
+        # ── Read R2 file (if provided) ──────────────────────────────────
+        file_r2_content = None
+        if file_r2 and file_r2.filename:
             file_r2_content = await file_r2.read()
             if len(file_r2_content) > settings.MAX_UPLOAD_SIZE:
                 raise HTTPException(
                     status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                    detail=f"R2 file too large. Maximum: {settings.MAX_UPLOAD_SIZE // (1024*1024)}MB",
+                    detail=f"R2 file too large. Maximum: {settings.MAX_UPLOAD_SIZE_HUMAN}",
                 )
 
         # ── Parse parameters ────────────────────────────────────────────

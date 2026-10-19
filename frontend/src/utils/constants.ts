@@ -34,5 +34,3 @@ export const POLLING_INTERVALS = {
   STATUS_CHECK: 2000, // 2 seconds
   PROGRESS_UPDATE: 1000, // 1 second
 };
-
-export const MAX_FILE_SIZE = 500 * 1024 * 1024; // 500MB0

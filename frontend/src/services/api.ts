@@ -118,6 +118,29 @@ export async function getHostGenomes(): Promise<HostGenome[]> {
   const response = await axiosInstance.get('/pipeline/host-genomes');
   return response.data;
 }
+
+/**
+ * Upload constraints, as configured on the server (MAX_UPLOAD_SIZE in the
+ * project-root .env). The limit is per file: in paired-end mode R1 and R2
+ * are each allowed up to maxUploadSize.
+ */
+export interface UploadLimits {
+  /** Per-file limit in bytes */
+  maxUploadSize: number;
+  /** The same limit, formatted for display, e.g. "500 MB" */
+  maxUploadSizeHuman: string;
+  allowedExtensions: string[];
+}
+
+export async function getUploadLimits(): Promise<UploadLimits> {
+  const response = await axiosInstance.get('/pipeline/limits');
+  const d = response.data;
+  return {
+    maxUploadSize: d.max_upload_size,
+    maxUploadSizeHuman: d.max_upload_size_human,
+    allowedExtensions: d.allowed_extensions,
+  };
+}
 // ============================================================
 // Pipeline Functions
 // ============================================================
@@ -285,7 +308,8 @@ const api = {
   submitPipeline,
   submitPipelinePaired,
   getPipelineTypes,
-  
+  getUploadLimits,
+
   // Jobs/Tasks
   getTaskStatus,
   getJobStatus,

@@ -6,6 +6,8 @@ import { ProgressBar } from '../components/monitoring/ProgressBar';
 import api from '../services/api';
 import { getHostGenomes, HostGenome } from '../services/api';
 import { validators } from '../services/validation';
+import { useUploadLimits } from '../hooks/useUploadLimits';
+import { formatBytes } from '../utils/helpers';
 import { PipelineParameters } from '../types/pipeline';
 import { CheckCircle, AlertTriangle } from 'lucide-react';
 import { useI18n } from '../i18n';
@@ -19,6 +21,8 @@ type ReadMode = 'paired' | 'single';
 
 const SubmitPipeline: React.FC<SubmitPipelineProps> = ({ setCurrentPage, setGlobalTaskId }) => {
   const { t } = useI18n();
+  // Per-file size limit from the server (MAX_UPLOAD_SIZE in the root .env).
+  const { limits, exceedsLimit } = useUploadLimits();
 
   const [readMode, setReadMode] = useState<ReadMode>('paired');
   const [fileR1, setFileR1] = useState<File | null>(null);
@@ -44,6 +48,14 @@ const SubmitPipeline: React.FC<SubmitPipelineProps> = ({ setCurrentPage, setGlob
       .catch(() => setHostGenomes([]));
   }, []);
 
+  // ── File size (limit comes from the server; null while loading) ─────
+  const tooLargeError = (file: File): string =>
+    t('submit.err.tooLarge', {
+      name: file.name,
+      size: formatBytes(file.size, 1),
+      max: limits?.maxUploadSizeHuman ?? '',
+    });
+
   // ── Paired-end validation ──────────────────────────────────────────
   const validatePairedFiles = (r1: File | null, r2: File | null): string[] => {
     const errs: string[] = [];
@@ -51,6 +63,8 @@ const SubmitPipeline: React.FC<SubmitPipelineProps> = ({ setCurrentPage, setGlob
     if (!r2) errs.push(t('submit.err.r2Required'));
     if (r1 && !validators.isValidSequenceFile(r1)) errs.push(t('submit.err.r1Invalid'));
     if (r2 && !validators.isValidSequenceFile(r2)) errs.push(t('submit.err.r2Invalid'));
+    if (r1 && exceedsLimit(r1)) errs.push(tooLargeError(r1));
+    if (r2 && exceedsLimit(r2)) errs.push(tooLargeError(r2));
 
     if (r1 && r2) {
       const n1 = r1.name.toLowerCase();
@@ -82,6 +96,10 @@ const SubmitPipeline: React.FC<SubmitPipelineProps> = ({ setCurrentPage, setGlob
       setErrors([t('submit.err.r1Select')]);
       return;
     }
+    if (exceedsLimit(file)) {
+      setErrors([tooLargeError(file)]);
+      return;
+    }
     setFileR1(file);
     setErrors([]);
   };
@@ -91,6 +109,10 @@ const SubmitPipeline: React.FC<SubmitPipelineProps> = ({ setCurrentPage, setGlob
       setErrors([t('submit.err.r2Select')]);
       return;
     }
+    if (exceedsLimit(file)) {
+      setErrors([tooLargeError(file)]);
+      return;
+    }
     setFileR2(file);
     setErrors([]);
   };
@@ -98,6 +120,10 @@ const SubmitPipeline: React.FC<SubmitPipelineProps> = ({ setCurrentPage, setGlob
   const handleSingleSelect = (file: File) => {
     if (!validators.isValidSequenceFile(file)) {
       setErrors([t('submit.err.singleSelect')]);
+      return;
+    }
+    if (exceedsLimit(file)) {
+      setErrors([tooLargeError(file)]);
       return;
     }
     setSingleFile(file);
@@ -120,6 +146,7 @@ const SubmitPipeline: React.FC<SubmitPipelineProps> = ({ setCurrentPage, setGlob
       if (!singleFile) validationErrors.push(t('submit.err.noFile'));
       else if (!validators.isValidSequenceFile(singleFile))
         validationErrors.push(t('submit.err.invalidType'));
+      else if (exceedsLimit(singleFile)) validationErrors.push(tooLargeError(singleFile));
     }
 
     // validators.* messages come from services/validation and stay English.
@@ -201,6 +228,11 @@ const SubmitPipeline: React.FC<SubmitPipelineProps> = ({ setCurrentPage, setGlob
                   <p className="text-xs text-gray-500 mt-1">{t('submit.single.text')}</p>
                 </button>
               </div>
+              {limits && (
+                <p className="text-xs text-gray-500 mt-2">
+                  {t('submit.maxSize', { max: limits.maxUploadSizeHuman })}
+                </p>
+              )}
             </div>
 
             {/* ── Paired-end upload ───────────────────────────────── */}

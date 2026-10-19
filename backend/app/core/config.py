@@ -3,6 +3,7 @@ import os
 from typing import Optional, List
 from pydantic import field_validator
 from pydantic_settings import BaseSettings
+from app.core.filesize import parse_size, format_size
 
 
 class Settings(BaseSettings):
@@ -94,7 +95,25 @@ class Settings(BaseSettings):
     MINIO_LOGS_BUCKET: str = "pipeline-logs"
     
     # File Upload Settings
-    MAX_UPLOAD_SIZE: int = 100 * 1024 * 1024  # 100MB
+    # Single source of truth: MAX_UPLOAD_SIZE in the project-root .env
+    # (e.g. "500 MB", "3 GB"). docker-compose passes it to the backend via
+    # env_file and to the frontend/nginx container via environment. The
+    # default below only applies when the variable is missing entirely.
+    # The limit is per file: in paired-end mode R1 and R2 are each allowed
+    # up to this size.
+    MAX_UPLOAD_SIZE: int = 100 * 1024 * 1024  # 100 MB
+
+    @field_validator("MAX_UPLOAD_SIZE", mode="before")
+    @classmethod
+    def parse_max_upload_size(cls, v):
+        # Accept "500 MB" / "3GB" / "524288000"; fail loudly on garbage.
+        return parse_size(v)
+
+    @property
+    def MAX_UPLOAD_SIZE_HUMAN(self) -> str:
+        """The limit as shown in error messages and the UI, e.g. "500 MB"."""
+        return format_size(self.MAX_UPLOAD_SIZE)
+
     ALLOWED_EXTENSIONS: List[str] = [
         "fasta", "fa", "fna", "ffn", "faa", "frn",  # FASTA formats
         "fastq", "fq",  # FASTQ formats
