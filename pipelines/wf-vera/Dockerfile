@@ -31,6 +31,7 @@ RUN apt-get update --quiet \
         software-properties-common \
         autoconf \
         automake \
+        bcftools \
     && rm -rf /var/lib/apt/lists/* \
     && apt-get autoremove --yes \
     && apt-get clean
