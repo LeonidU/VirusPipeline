@@ -1,0 +1,97 @@
+From fca6fa7772b44390191074eb761ab48eaec56a57 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 20 Oct 2026 00:44:50 +0400
+Subject: [PATCH] Fix mixed-content block on POST /api/v1/uploads (nginx
+ trailing-slash redirect)
+
+location /api/v1/uploads/ + proxy_pass made nginx answer POST /api/v1/uploads
+with a 301 to the slashed URI; the browser re-issued it as GET, Starlette's
+redirect_slashes bounced it back with a 307 built from request.url, which is
+plain http because uvicorn did not trust X-Forwarded-Proto from the nginx
+container -> Firefox blocked it as mixed content and nothing reached the logs.
+
+- nginx: location /api/v1/uploads (no trailing slash), proxy_pass without URI
+- uvicorn: --proxy-headers --forwarded-allow-ips='*' (compose + Dockerfile)
+  so any backend-built URL carries the real scheme
+
+(The e2e tests missed this because TestClient and axios follow redirects.)
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GhpD2y1KCV9cftw4Ry22oN
+---
+ backend/Dockerfile           |  2 +-
+ docker-compose.yml           |  5 ++++-
+ frontend/nginx.conf.template | 24 ++++++++++++++++--------
+ 3 files changed, 21 insertions(+), 10 deletions(-)
+
+diff --git a/backend/Dockerfile b/backend/Dockerfile
+index 6aac489..2026b35 100644
+--- a/backend/Dockerfile
++++ b/backend/Dockerfile
+@@ -25,5 +25,5 @@ USER appuser
+ EXPOSE 8000
+ 
+ # Run the application
+-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
++CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*"]
+ 
+diff --git a/docker-compose.yml b/docker-compose.yml
+index e893dec..043aea5 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -100,7 +100,10 @@ services:
+         condition: service_healthy
+     networks:
+       - pipeline_network
+-    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
++    # --proxy-headers: trust X-Forwarded-Proto/For from nginx, so anything the
++    # backend builds from request.url (redirects, absolute links) says https.
++    # The backend is only reachable from the compose network, hence '*'.
++    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --proxy-headers --forwarded-allow-ips='*'
+ 
+ 
+   workers:
+diff --git a/frontend/nginx.conf.template b/frontend/nginx.conf.template
+index 08ad3a1..341af05 100644
+--- a/frontend/nginx.conf.template
++++ b/frontend/nginx.conf.template
+@@ -24,10 +24,14 @@ server {
+         return 301 https://pandoradb.org$request_uri;
+     }
+ 
+-    # Chunked upload parts: stream straight to the backend instead of
+-    # spooling every part to nginx's temp dir first.
+-    location /api/v1/uploads/ {
+-        proxy_pass http://backend:8000/api/v1/uploads/;
++    # Chunked upload API: stream request bodies straight to the backend
++    # instead of spooling every part to nginx's temp dir first.
++    # No trailing slash on purpose: a prefix location ending in "/" with a
++    # proxy_pass makes nginx answer "POST /api/v1/uploads" with a 301 to
++    # ".../uploads/", which the browser turns into a GET and the backend then
++    # bounces back with a (plain-http) 307 — blocked as mixed content.
++    location /api/v1/uploads {
++        proxy_pass http://backend:8000;
+         proxy_set_header Host $host;
+         proxy_set_header X-Real-IP $remote_addr;
+         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+@@ -80,10 +84,14 @@ server {
+         try_files $uri $uri/ /index.html;
+     }
+ 
+-    # Chunked upload parts: stream straight to the backend instead of
+-    # spooling every part to nginx's temp dir first.
+-    location /api/v1/uploads/ {
+-        proxy_pass http://backend:8000/api/v1/uploads/;
++    # Chunked upload API: stream request bodies straight to the backend
++    # instead of spooling every part to nginx's temp dir first.
++    # No trailing slash on purpose: a prefix location ending in "/" with a
++    # proxy_pass makes nginx answer "POST /api/v1/uploads" with a 301 to
++    # ".../uploads/", which the browser turns into a GET and the backend then
++    # bounces back with a (plain-http) 307 — blocked as mixed content.
++    location /api/v1/uploads {
++        proxy_pass http://backend:8000;
+         proxy_set_header Host $host;
+         proxy_set_header X-Real-IP $remote_addr;
+         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+-- 
+2.43.0

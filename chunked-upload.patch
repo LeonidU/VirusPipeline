@@ -1,0 +1,2251 @@
+From f3d88efd423e78ce418848c7c71e6304f3c63a88 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 19 Oct 2026 20:03:52 +0400
+Subject: [PATCH] Chunked, resumable uploads: files up to MAX_UPLOAD_SIZE never
+ pass through RAM
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Backend
+- models/upload_session.py: UploadSession + UploadPart (parts in their own
+  table so parallel PUTs never clobber each other); FK job_id ON DELETE CASCADE
+- services/upload_service.py (boto3): one S3 multipart upload per session in
+  <input bucket>/uploads/<id>/<file>; per-part exact-size check, size limit
+  enforced on the declared size (413 before any byte) and on received bytes;
+  complete() verifies the assembled object size; cleanup_stale() aborts
+  pending / deletes completed-unattached sessions older than
+  UPLOAD_SESSION_MAX_AGE_HOURS, run as a background task on every new session
+  and via DELETE /uploads/stale/sweep (admin)
+- endpoints/uploads.py: POST /uploads, PUT /uploads/{id}/parts/{n} (raw body,
+  streamed and capped at chunk_size), GET /uploads/{id}, POST .../complete,
+  DELETE /uploads/{id}; all scoped to the current user
+- /pipeline/submit is now JSON {files:[{upload_id, role}], parameters, ...}
+  referencing completed sessions; the multipart-form endpoint that read whole
+  files into memory is gone
+- config: UPLOAD_CHUNK_SIZE (default 64 MB, min 5 MB), UPLOAD_OBJECT_PREFIX,
+  UPLOAD_SESSION_MAX_AGE_HOURS; /pipeline/limits also returns chunk_size
+- storage/cleanup/failed and the worker retention task also delete
+  uploads/<id>/ objects listed in job.input_data.files[]
+
+Frontend
+- services/upload.ts: uploadFileChunked — File.slice parts, 3 in parallel,
+  retry with backoff, cancel via AbortSignal (server session deleted), resume
+  after reload via a localStorage fingerprint (skips received parts)
+- services/axiosClient.ts: shared axios instance (moved out of api.ts so
+  upload.ts and api.ts don't import each other); submitPipeline /
+  submitPipelinePaired keep their signatures but upload in chunks then POST
+  JSON; SubmitPipeline shows real byte progress and a Cancel button
+
+nginx / compose
+- client_max_body_size is now derived from UPLOAD_CHUNK_SIZE (one part +
+  1 MiB) instead of 2×MAX_UPLOAD_SIZE; /api/v1/uploads/ proxies with
+  proxy_request_buffering off; frontend service gets UPLOAD_CHUNK_SIZE
+
+Worker
+- downloaded inputs are moved, not copied, into the job dir (halves the
+  per-job disk footprint for multi-GB pairs)
+
+Verified against a local SeaweedFS (weed server -s3, same flags as prod):
+out-of-order and re-sent parts, size checks, abort, stale sweep, FK cascade,
+sha256 of assembled objects; the frontend client bundled for Node against the
+same backend: 413 surfacing, retry on 503, cancel, resume with only missing
+parts sent.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GhpD2y1KCV9cftw4Ry22oN
+---
+ backend/app/api/v1/endpoints/pipeline.py      | 199 ++++----
+ backend/app/api/v1/endpoints/storage.py       |  61 +--
+ backend/app/api/v1/endpoints/uploads.py       | 191 ++++++++
+ backend/app/api/v1/router.py                  |   4 +
+ backend/app/core/config.py                    |  20 +
+ backend/app/db/base.py                        |   1 +
+ backend/app/models/__init__.py                |   4 +-
+ backend/app/models/upload_session.py          |  94 ++++
+ backend/app/services/upload_service.py        | 455 ++++++++++++++++++
+ backend/requirements.txt                      |   1 +
+ docker-compose.yml                            |   9 +-
+ frontend/Dockerfile                           |   2 +-
+ .../docker-entrypoint.d/10-upload-limit.envsh |  29 +-
+ frontend/nginx.conf.template                  |  34 +-
+ frontend/src/i18n/en.ts                       |   2 +
+ frontend/src/i18n/ru.ts                       |   2 +
+ frontend/src/pages/SubmitPipeline.tsx         |  85 +++-
+ frontend/src/services/api.ts                  | 139 ++----
+ frontend/src/services/axiosClient.ts          |  61 +++
+ frontend/src/services/upload.ts               | 240 +++++++++
+ workers/app/executor/pipeline_executor.py     |  14 +-
+ workers/app/tasks/cleanup_task.py             |  29 +-
+ workers/app/utils/db_client.py                |   1 +
+ 23 files changed, 1400 insertions(+), 277 deletions(-)
+ create mode 100644 backend/app/api/v1/endpoints/uploads.py
+ create mode 100644 backend/app/models/upload_session.py
+ create mode 100644 backend/app/services/upload_service.py
+ create mode 100644 frontend/src/services/axiosClient.ts
+ create mode 100644 frontend/src/services/upload.ts
+
+diff --git a/backend/app/api/v1/endpoints/pipeline.py b/backend/app/api/v1/endpoints/pipeline.py
+index f4e45b7..b874923 100644
+--- a/backend/app/api/v1/endpoints/pipeline.py
++++ b/backend/app/api/v1/endpoints/pipeline.py
+@@ -4,19 +4,19 @@ Pipeline submission and management endpoints.
+ """
+ 
+ import logging
+-import json
+ import os
+ import glob
+ import uuid
+-from typing import List, Optional
+-from io import BytesIO
+-from fastapi import APIRouter, Depends, HTTPException, status, Request, UploadFile, File, Form
++from typing import Any, Dict, List, Optional
++from fastapi import APIRouter, Depends, HTTPException, status, Request
++from pydantic import BaseModel, Field, field_validator
+ from sqlalchemy.orm import Session
+ from app.db.session import get_db
+ from app.services.job_service import JobService
+-from app.services.storage_service import get_storage_service, StorageService
+ from app.schemas.pipeline import PipelineSubmit, PipelineResponse, SubmitResponse, ApiResponseWrapper
+ from app.models.job import JobPriority, JobStatus
++from app.models.upload_session import UploadStatus
++from app.services.upload_service import UploadService, UploadError
+ from app.core.exceptions import PipelineNotFoundException
+ from app.core.config import settings
+ from app.core.auth import get_current_user
+@@ -26,26 +26,26 @@ router = APIRouter()
+ logger = logging.getLogger(__name__)
+ 
+ 
+-def validate_file_extension(filename: str) -> bool:
+-    """Validate if file extension is allowed"""
+-    if not filename or '.' not in filename:
+-        return False
+-    extension = filename.rsplit('.', 1)[1].lower()
+-    return extension in settings.ALLOWED_EXTENSIONS
++class SubmitFile(BaseModel):
++    upload_id: str = Field(..., description="Completed upload session id (POST /uploads ... /complete)")
++    role: str = Field("single", description="'single' | 'R1' | 'R2'")
+ 
++    @field_validator("role")
++    @classmethod
++    def normalize_role(cls, v: str) -> str:
++        v = (v or "single").strip()
++        if v.lower() == "single":
++            return "single"
++        if v.upper() in ("R1", "R2"):
++            return v.upper()
++        raise ValueError("role must be 'single', 'R1' or 'R2'")
+ 
+-def ensure_within_upload_limit(upload: UploadFile, label: str) -> None:
+-    """
+-    Reject an upload that exceeds settings.MAX_UPLOAD_SIZE (per file).
+ 
+-    Starlette already knows the size after parsing the multipart body
+-    (UploadFile.size), so this check runs before the file is read into memory.
+-    """
+-    if upload.size is not None and upload.size > settings.MAX_UPLOAD_SIZE:
+-        raise HTTPException(
+-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+-            detail=f"{label} file too large. Maximum: {settings.MAX_UPLOAD_SIZE_HUMAN}",
+-        )
++class SubmitRequest(BaseModel):
++    files: List[SubmitFile] = Field(..., min_length=1, max_length=2)
++    parameters: Dict[str, Any] = Field(default_factory=dict)
++    pipeline_type: str = Field(default="virus_identification")
++    priority: int = Field(default=2, description="Job priority (1=LOW, 2=NORMAL, 3=HIGH, 4=CRITICAL)")
+ 
+ 
+ @router.get("/limits")
+@@ -59,154 +59,128 @@ async def get_upload_limits():
+     return {
+         "max_upload_size": settings.MAX_UPLOAD_SIZE,
+         "max_upload_size_human": settings.MAX_UPLOAD_SIZE_HUMAN,
++        "chunk_size": settings.UPLOAD_CHUNK_SIZE,
+         "allowed_extensions": settings.ALLOWED_EXTENSIONS,
+     }
+ 
+ 
+ @router.post("/submit")
+ async def submit_pipeline(
++    body: SubmitRequest,
+     request: Request,
+-    file: UploadFile = File(..., description="Input file (FASTA/FASTQ) — R1 for paired-end"),
+-    file_r2: Optional[UploadFile] = File(None, description="Reverse reads (R2) for paired-end"),
+-    parameters: str = Form(default="{}", description="Pipeline parameters as JSON string"),
+-    pipeline_type: str = Form(default="virus_identification", description="Pipeline type"),
+-    priority: int = Form(default=2, description="Job priority (1-4)"),
+     db: Session = Depends(get_db),
+-    current_user: User = Depends(get_current_user)
++    current_user: User = Depends(get_current_user),
+ ):
+     """
+-    Submit a new pipeline for execution with file upload.
++    Submit a new pipeline run over files that were already uploaded through
++    the chunked upload API (POST /uploads, PUT parts, POST complete).
++
++    JSON body:
++    - files: one entry {upload_id, role: "single"} or two entries with roles
++      "R1" and "R2" for paired-end reads
++    - parameters: pipeline parameters
++    - pipeline_type, priority
+ 
+-    Accepts multipart form data with:
+-    - file: The input file (FASTA/FASTQ format) — R1 for paired-end
+-    - file_r2: (Optional) Reverse reads file (R2) for paired-end
+-    - parameters: JSON string with pipeline parameters
+-    - pipeline_type: Type of pipeline to execute
+-    - priority: Job priority level (1=LOW, 2=NORMAL, 3=HIGH, 4=CRITICAL)
++    The file bytes never pass through this endpoint: it only validates the
++    sessions, records their object paths in the job and marks them attached.
+     """
+     try:
+-        # ── Validate R1 file ────────────────────────────────────────────
+-        if not validate_file_extension(file.filename):
++        # ── Resolve roles ───────────────────────────────────────────────
++        roles = [f.role for f in body.files]
++        if len(body.files) == 1 and roles != ["single"]:
+             raise HTTPException(
+                 status_code=status.HTTP_400_BAD_REQUEST,
+-                detail=f"Invalid file type for R1. Allowed: {', '.join(settings.ALLOWED_EXTENSIONS)}",
++                detail="A single file must have role 'single'; paired-end needs both R1 and R2",
+             )
+-
+-        ensure_within_upload_limit(file, "R1")
+-
+-        # Check R2 before reading R1 into memory, so an oversized R2 is
+-        # rejected without first buffering a full R1.
+-        if file_r2 and file_r2.filename:
+-            if not validate_file_extension(file_r2.filename):
+-                raise HTTPException(
+-                    status_code=status.HTTP_400_BAD_REQUEST,
+-                    detail=f"Invalid file type for R2. Allowed: {', '.join(settings.ALLOWED_EXTENSIONS)}",
+-                )
+-            ensure_within_upload_limit(file_r2, "R2")
+-
+-        file_content = await file.read()
+-        if len(file_content) > settings.MAX_UPLOAD_SIZE:
++        if len(body.files) == 2 and sorted(roles) != ["R1", "R2"]:
+             raise HTTPException(
+-                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+-                detail=f"R1 file too large. Maximum: {settings.MAX_UPLOAD_SIZE_HUMAN}",
++                status_code=status.HTTP_400_BAD_REQUEST,
++                detail="Paired-end submission needs exactly one R1 and one R2 file",
+             )
+-
+-        # ── Read R2 file (if provided) ──────────────────────────────────
+-        file_r2_content = None
+-        if file_r2 and file_r2.filename:
+-            file_r2_content = await file_r2.read()
+-            if len(file_r2_content) > settings.MAX_UPLOAD_SIZE:
+-                raise HTTPException(
+-                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+-                    detail=f"R2 file too large. Maximum: {settings.MAX_UPLOAD_SIZE_HUMAN}",
+-                )
+-
+-        # ── Parse parameters ────────────────────────────────────────────
+-        try:
+-            params_dict = json.loads(parameters) if parameters else {}
+-        except json.JSONDecodeError:
++        is_paired = len(body.files) == 2
++        ordered = sorted(body.files, key=lambda f: {"single": 0, "R1": 0, "R2": 1}[f.role])
++
++        # ── Resolve upload sessions (must be this user's and completed) ───
++        upload_service = UploadService(db)
++        sessions = []
++        for f in ordered:
++            try:
++                sessions.append(upload_service.get_session(f.upload_id, user_id=current_user.id))
++            except UploadError as e:
++                raise HTTPException(status_code=e.status_code, detail=e.detail)
++        if is_paired and sessions[0].id == sessions[1].id:
+             raise HTTPException(
+                 status_code=status.HTTP_400_BAD_REQUEST,
+-                detail="Invalid JSON in parameters field",
++                detail="R1 and R2 refer to the same upload",
+             )
++        for sess, f in zip(sessions, ordered):
++            if sess.status != UploadStatus.COMPLETED:
++                raise HTTPException(
++                    status_code=status.HTTP_409_CONFLICT,
++                    detail=(
++                        f"Upload {sess.id} ({f.role}, {sess.filename}) is {sess.status.value}; "
++                        f"it must be completed before submitting"
++                    ),
++                )
+ 
+         # ── Priority ────────────────────────────────────────────────────
+         try:
+-            priority_enum = JobPriority(priority)
++            priority_enum = JobPriority(body.priority)
+         except ValueError:
+             priority_enum = JobPriority.NORMAL
+ 
+         # ── Generate job ID ─────────────────────────────────────────────
+         job_id = f"JOB-{uuid.uuid4().hex[:12].upper()}"
+ 
+-        # ── Upload R1 to MinIO ──────────────────────────────────────────
+-        storage_service = get_storage_service()
+-        r1_data = BytesIO(file_content)
+-        input_file_path = storage_service.upload_input_file(
+-            file_data=r1_data,
+-            filename=file.filename,
+-            job_id=job_id,
+-            content_type=file.content_type,
+-        )
+-
+-        # ── Upload R2 to MinIO (if provided) ────────────────────────────
+-        input_file_r2_path = None
+-        if file_r2_content:
+-            r2_data = BytesIO(file_r2_content)
+-            input_file_r2_path = storage_service.upload_input_file(
+-                file_data=r2_data,
+-                filename=file_r2.filename,
+-                job_id=job_id,
+-                content_type=file_r2.content_type,
+-            )
+-
+         # ── Client IP ───────────────────────────────────────────────────
+         client_ip = request.client.host if request.client else None
+ 
+-        # ── Build input_data with all file info ─────────────────────────
+-        is_paired = input_file_r2_path is not None
++        # ── Build input_data (same shape the worker already reads) ──────
++        r1 = sessions[0]
+         input_data = {
+-            "filename": file.filename,
+-            "file_size": len(file_content),
+-            "content_type": file.content_type,
++            "filename": r1.filename,
++            "file_size": r1.size,
++            "content_type": r1.content_type,
+             "is_paired": is_paired,
+         }
+-
+-        # Store all files for the worker to download
+         files_list = [
+-            {"path": input_file_path, "filename": file.filename, "role": "R1"},
++            {"path": r1.object_name, "filename": r1.filename, "role": "R1", "upload_id": r1.id},
+         ]
+         if is_paired:
+-            input_data["filename_r2"] = file_r2.filename
+-            input_data["file_size_r2"] = len(file_r2_content)
++            r2 = sessions[1]
++            input_data["filename_r2"] = r2.filename
++            input_data["file_size_r2"] = r2.size
+             files_list.append(
+-                {"path": input_file_r2_path, "filename": file_r2.filename, "role": "R2"}
++                {"path": r2.object_name, "filename": r2.filename, "role": "R2", "upload_id": r2.id}
+             )
+-
+         input_data["files"] = files_list
+ 
+         # ── Create job ──────────────────────────────────────────────────
+         job_service = JobService(db)
+         job = job_service.create_job(
+             job_id=job_id,
+-            pipeline_type=pipeline_type,
+-            pipeline_name=f"{pipeline_type.replace('_', ' ').title()} Pipeline",
+-            parameters=params_dict,
++            pipeline_type=body.pipeline_type,
++            pipeline_name=f"{body.pipeline_type.replace('_', ' ').title()} Pipeline",
++            parameters=body.parameters,
+             input_data=input_data,
+             priority=priority_enum,
+             submitted_by=current_user.username,
+             source_ip=client_ip,
+-            input_file_path=input_file_path,
++            input_file_path=r1.object_name,
+         )
+ 
++        # The job row exists now, so the sessions can reference it (FK).
++        for sess in sessions:
++            upload_service.attach_to_job(sess, job_id)
++
+         # ── Submit to Celery queue ──────────────────────────────────────
+         job_service.queue_job(job)
+ 
+         logger.info(
+             f"Pipeline submitted: {job_id} "
+             f"({'paired' if is_paired else 'single'}, "
+-            f"R1={file.filename}"
+-            f"{', R2=' + file_r2.filename if is_paired else ''})"
++            f"R1={r1.filename}"
++            f"{', R2=' + sessions[1].filename if is_paired else ''})"
+         )
+ 
+         return {
+@@ -231,7 +205,8 @@ async def submit_pipeline(
+             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+             detail=f"Internal error: {str(e)}",
+         )
+-    
++
++
+ @router.get("/host-genomes")
+ async def list_host_genomes(
+     current_user: User = Depends(get_current_user),
+diff --git a/backend/app/api/v1/endpoints/storage.py b/backend/app/api/v1/endpoints/storage.py
+index ab220ca..0eab482 100644
+--- a/backend/app/api/v1/endpoints/storage.py
++++ b/backend/app/api/v1/endpoints/storage.py
+@@ -472,40 +472,47 @@ async def cleanup_failed_jobs(
+     job_ids = [j.job_id for j in jobs_to_delete]
+     details.append(f"Found {len(job_ids)} non-completed jobs")
+ 
+-    buckets_to_clean = [
+-        settings.MINIO_INPUT_BUCKET,
+-        settings.MINIO_OUTPUT_BUCKET,
+-    ]
+-
+-    for bucket in buckets_to_clean:
++    # (bucket, prefix) pairs per job. Besides the legacy <job_id>/ folders, files
++    # that came in through the chunked upload API live under
++    # uploads/<upload_id>/ in the input bucket (see input_data.files[].path).
++    targets: List[tuple] = []
++    for j in jobs_to_delete:
++        for bucket in (settings.MINIO_INPUT_BUCKET, settings.MINIO_OUTPUT_BUCKET):
++            targets.append((bucket, f"{j.job_id}/"))
++        for f in ((j.input_data or {}).get("files") or []):
++            parts = ((f or {}).get("path") or "").split("/")
++            if len(parts) == 3 and parts[0] == "uploads" and parts[1]:
++                targets.append((settings.MINIO_INPUT_BUCKET, f"{parts[0]}/{parts[1]}/"))
++
++    for bucket, prefix in targets:
+         try:
+             if not client.bucket_exists(bucket):
+                 continue
+         except Exception:
+             continue
+ 
+-        for job_id in job_ids:
+-            try:
+-                objects = list(client.list_objects(bucket, prefix=f"{job_id}/", recursive=True))
+-                if not objects:
+-                    continue
++        label = f"{bucket}/{prefix}"
++        try:
++            objects = list(client.list_objects(bucket, prefix=prefix, recursive=True))
++            if not objects:
++                continue
+ 
+-                if not dry_run:
+-                    errors = list(client.remove_objects(
+-                        bucket,
+-                        [DeleteObject(obj.object_name) for obj in objects],
+-                    ))
+-                    if errors:
+-                        details.append(f"Errors in {bucket}/{job_id}/: {errors}")
+-
+-                deleted_objects += len(objects)
+-                deleted_folders += 1
+-                details.append(
+-                    f"{'Would delete' if dry_run else 'Deleted'} "
+-                    f"{len(objects)} objects in {bucket}/{job_id}/"
+-                )
+-            except Exception as e:
+-                details.append(f"Error on {bucket}/{job_id}: {e}")
++            if not dry_run:
++                errors = list(client.remove_objects(
++                    bucket,
++                    [DeleteObject(obj.object_name) for obj in objects],
++                ))
++                if errors:
++                    details.append(f"Errors in {label}: {errors}")
++
++            deleted_objects += len(objects)
++            deleted_folders += 1
++            details.append(
++                f"{'Would delete' if dry_run else 'Deleted'} "
++                f"{len(objects)} objects in {label}"
++            )
++        except Exception as e:
++            details.append(f"Error on {label}: {e}")
+ 
+     deleted_jobs_count = len(jobs_to_delete)
+     if not dry_run:
+diff --git a/backend/app/api/v1/endpoints/uploads.py b/backend/app/api/v1/endpoints/uploads.py
+new file mode 100644
+index 0000000..41d1617
+--- /dev/null
++++ b/backend/app/api/v1/endpoints/uploads.py
+@@ -0,0 +1,191 @@
++# backend/app/api/v1/endpoints/uploads.py
++"""
++Chunked upload endpoints (see services/upload_service.py for the design).
++
++All routes require a logged-in user and only ever expose that user's own
++sessions. Part bodies are raw bytes (Content-Type: application/octet-stream),
++not multipart forms: one part per request, size fixed by the session's
++chunk_size, so nginx only has to admit UPLOAD_CHUNK_SIZE-sized requests.
++"""
++
++import logging
++from typing import Optional
++
++from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
++from fastapi.concurrency import run_in_threadpool
++from pydantic import BaseModel, Field
++from sqlalchemy.orm import Session
++
++from app.core.auth import get_current_user, require_admin
++from app.core.config import settings
++from app.db.session import get_db
++from app.models.user import User
++from app.services.upload_service import (
++    UploadError,
++    UploadService,
++    cleanup_stale_uploads,
++)
++
++router = APIRouter()
++logger = logging.getLogger(__name__)
++
++
++class UploadCreate(BaseModel):
++    filename: str = Field(..., min_length=1, max_length=255)
++    size: int = Field(..., gt=0, description="File size in bytes")
++    content_type: Optional[str] = Field(None, max_length=255)
++
++
++def _http(e: UploadError) -> HTTPException:
++    return HTTPException(status_code=e.status_code, detail=e.detail)
++
++
++@router.post("", status_code=status.HTTP_201_CREATED)
++def create_upload(
++    body: UploadCreate,
++    background_tasks: BackgroundTasks,
++    db: Session = Depends(get_db),
++    current_user: User = Depends(get_current_user),
++):
++    """
++    Open an upload session. Rejected with 413 right here if `size` exceeds
++    MAX_UPLOAD_SIZE — nothing is transferred first.
++    """
++    service = UploadService(db)
++    try:
++        session = service.create_session(
++            user_id=current_user.id,
++            filename=body.filename,
++            size=body.size,
++            content_type=body.content_type,
++        )
++    except UploadError as e:
++        raise _http(e)
++
++    # Opportunistic housekeeping: uploads are the only thing that creates
++    # upload garbage, so this is the natural place to sweep it. Runs after the
++    # response is sent.
++    background_tasks.add_task(cleanup_stale_uploads)
++
++    return {
++        "upload_id": session.id,
++        "chunk_size": session.chunk_size,
++        "total_parts": session.total_parts,
++        "max_upload_size": settings.MAX_UPLOAD_SIZE,
++    }
++
++
++@router.get("/{upload_id}")
++def get_upload(
++    upload_id: str,
++    db: Session = Depends(get_db),
++    current_user: User = Depends(get_current_user),
++):
++    """Session state, including which parts have arrived — used to resume."""
++    service = UploadService(db)
++    try:
++        session = service.get_session(upload_id, user_id=current_user.id)
++    except UploadError as e:
++        raise _http(e)
++    return service.describe(session)
++
++
++@router.put("/{upload_id}/parts/{part_number}")
++async def put_part(
++    upload_id: str,
++    part_number: int,
++    request: Request,
++    db: Session = Depends(get_db),
++    current_user: User = Depends(get_current_user),
++):
++    """
++    Receive one part. The body is read incrementally and capped at the part's
++    expected size, so a misbehaving client cannot make the server buffer more
++    than one chunk.
++    """
++    service = UploadService(db)
++    try:
++        session = service.get_session(upload_id, user_id=current_user.id)
++    except UploadError as e:
++        raise _http(e)
++
++    if session.total_parts and (part_number < 1 or part_number > session.total_parts):
++        raise HTTPException(
++            status_code=status.HTTP_400_BAD_REQUEST,
++            detail=f"Part number must be between 1 and {session.total_parts}",
++        )
++
++    # Fail fast on an announced oversize before reading anything.
++    content_length = request.headers.get("content-length")
++    if content_length is not None:
++        try:
++            if int(content_length) > session.chunk_size:
++                raise HTTPException(
++                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
++                    detail=f"A part may not exceed {session.chunk_size} bytes",
++                )
++        except ValueError:
++            pass
++
++    buf = bytearray()
++    async for piece in request.stream():
++        buf += piece
++        if len(buf) > session.chunk_size:
++            raise HTTPException(
++                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
++                detail=f"A part may not exceed {session.chunk_size} bytes",
++            )
++
++    try:
++        # boto3 is blocking; keep the event loop free for other parts.
++        part = await run_in_threadpool(service.upload_part, session, part_number, bytes(buf), len(buf))
++    except UploadError as e:
++        raise _http(e)
++
++    return {
++        "upload_id": session.id,
++        "part_number": part.part_number,
++        "size": part.size,
++        "received_parts": service.received_parts(session),
++    }
++
++
++@router.post("/{upload_id}/complete")
++def complete_upload(
++    upload_id: str,
++    db: Session = Depends(get_db),
++    current_user: User = Depends(get_current_user),
++):
++    """Assemble the parts into the final object and verify its size."""
++    service = UploadService(db)
++    try:
++        session = service.get_session(upload_id, user_id=current_user.id)
++        session = service.complete(session)
++    except UploadError as e:
++        raise _http(e)
++    return service.describe(session)
++
++
++@router.delete("/{upload_id}")
++def abort_upload(
++    upload_id: str,
++    db: Session = Depends(get_db),
++    current_user: User = Depends(get_current_user),
++):
++    """Abort a pending upload or discard a completed-but-unused one."""
++    service = UploadService(db)
++    try:
++        session = service.get_session(upload_id, user_id=current_user.id)
++        service.abort(session)
++    except UploadError as e:
++        raise _http(e)
++    return {"upload_id": upload_id, "status": "aborted"}
++
++
++@router.delete("/stale/sweep", dependencies=[Depends(require_admin)])
++def sweep_stale_uploads(
++    max_age_hours: Optional[int] = None,
++    db: Session = Depends(get_db),
++):
++    """Admin: remove abandoned sessions now (the same sweep runs in the background on every new upload)."""
++    return UploadService(db).cleanup_stale(max_age_hours=max_age_hours)
+diff --git a/backend/app/api/v1/router.py b/backend/app/api/v1/router.py
+index bcff2af..349981c 100644
+--- a/backend/app/api/v1/router.py
++++ b/backend/app/api/v1/router.py
+@@ -13,6 +13,7 @@ from app.api.v1.endpoints.results import router as results_router
+ from app.api.v1.endpoints.storage import router as storage_router
+ from app.api.v1.endpoints.auth import router as auth_router
+ from app.api.v1.endpoints.users import router as users_router
++from app.api.v1.endpoints.uploads import router as uploads_router
+ 
+ api_router = APIRouter()
+ 
+@@ -25,6 +26,9 @@ api_router.include_router(users_router)
+ # Pipeline endpoints: /api/v1/pipeline/...
+ api_router.include_router(pipeline_router, prefix="/pipeline")
+ 
++# Chunked uploads of pipeline input files
++api_router.include_router(uploads_router, prefix="/uploads", tags=["uploads"])
++
+ # Jobs endpoints: /api/v1/jobs/...
+ api_router.include_router(jobs_router)
+ 
+diff --git a/backend/app/core/config.py b/backend/app/core/config.py
+index 8019858..2c19301 100644
+--- a/backend/app/core/config.py
++++ b/backend/app/core/config.py
+@@ -114,6 +114,26 @@ class Settings(BaseSettings):
+         """The limit as shown in error messages and the UI, e.g. "500 MB"."""
+         return format_size(self.MAX_UPLOAD_SIZE)
+ 
++    # Chunked uploads: the client sends each file as parts of this size (one
++    # PUT per part), the server stores them as an S3 multipart upload. Part
++    # requests are what nginx's client_max_body_size has to admit, so the
++    # frontend container derives that limit from the same variable. Minimum
++    # 5 MB (S3 multipart rule); the default keeps a 3 GB file at ~48 parts.
++    UPLOAD_CHUNK_SIZE: int = 64 * 1024 * 1024  # 64 MB
++    # Key prefix in MINIO_INPUT_BUCKET for files uploaded through sessions.
++    UPLOAD_OBJECT_PREFIX: str = "uploads"
++    # Sessions still pending, or completed but never attached to a job, are
++    # removed after this long (multipart upload aborted / object deleted).
++    UPLOAD_SESSION_MAX_AGE_HOURS: int = 24
++
++    @field_validator("UPLOAD_CHUNK_SIZE", mode="before")
++    @classmethod
++    def parse_upload_chunk_size(cls, v):
++        size = parse_size(v)
++        if size < 5 * 1024 * 1024:
++            raise ValueError("UPLOAD_CHUNK_SIZE must be at least 5 MB (S3 multipart minimum part size)")
++        return size
++
+     ALLOWED_EXTENSIONS: List[str] = [
+         "fasta", "fa", "fna", "ffn", "faa", "frn",  # FASTA formats
+         "fastq", "fq",  # FASTQ formats
+diff --git a/backend/app/db/base.py b/backend/app/db/base.py
+index 5058634..1ed7c21 100644
+--- a/backend/app/db/base.py
++++ b/backend/app/db/base.py
+@@ -3,6 +3,7 @@ from app.models.base import Base, Pipeline
+ from app.models.job import Job
+ from app.models.user import User  # noqa: F401  (must be imported so create_all() sees `users`)
+ from app.models.password_reset import PasswordResetToken  # noqa: F401  (`password_reset_tokens`)
++from app.models.upload_session import UploadSession, UploadPart  # noqa: F401  (`upload_sessions`, `upload_parts`)
+ #from app.models.pipeline import
+ 
+ # Import all models here for create_all()/Alembic to detect
+diff --git a/backend/app/models/__init__.py b/backend/app/models/__init__.py
+index 8229a79..cd38871 100644
+--- a/backend/app/models/__init__.py
++++ b/backend/app/models/__init__.py
+@@ -3,6 +3,8 @@ from .base import Base
+ from .job import Job, JobStatus, JobPriority
+ from .user import User
+ from .password_reset import PasswordResetToken
++from .upload_session import UploadSession, UploadPart, UploadStatus
+ #from .pipeline import Pipeline
+ 
+-__all__ = ["Base", "Job", "JobStatus", "JobPriority", "User", "PasswordResetToken"]  #, "Pipeline"]
++__all__ = ["Base", "Job", "JobStatus", "JobPriority", "User", "PasswordResetToken",
++           "UploadSession", "UploadPart", "UploadStatus"]  #, "Pipeline"]
+diff --git a/backend/app/models/upload_session.py b/backend/app/models/upload_session.py
+new file mode 100644
+index 0000000..521a732
+--- /dev/null
++++ b/backend/app/models/upload_session.py
+@@ -0,0 +1,94 @@
++# backend/app/models/upload_session.py
++"""
++Chunked upload sessions.
++
++A client uploads a large input file (up to MAX_UPLOAD_SIZE) as a sequence of
++parts, each one a short PUT of UPLOAD_CHUNK_SIZE bytes. On the storage side
++every session is an S3 multipart upload in the input bucket; the backend
++records which parts have arrived so an interrupted upload can be resumed, and
++/pipeline/submit later references completed sessions instead of carrying the
++file bytes itself.
++
++Lifecycle:  pending ──(all parts + complete)──▶ completed ──(submit)──▶ attached
++               └──(abort / stale)──▶ row deleted      └──(stale)──▶ row deleted
++
++The tables are created by Base.metadata.create_all() on startup (imported in
++app/db/base.py).
++"""
++from enum import Enum as PyEnum
++
++from sqlalchemy import (
++    BigInteger, Column, DateTime, Enum, ForeignKey, Integer, String,
++)
++from sqlalchemy.orm import relationship
++from sqlalchemy.sql import func
++
++from .base import Base
++
++
++class UploadStatus(PyEnum):
++    PENDING = "pending"        # multipart upload open, parts arriving
++    COMPLETED = "completed"    # object assembled and size-verified, not yet used by a job
++    ATTACHED = "attached"      # referenced by a job (input_data.files[])
++
++
++class UploadSession(Base):
++    __tablename__ = "upload_sessions"
++
++    # Opaque id handed to the client; also the object-key prefix in storage.
++    id = Column(String(32), primary_key=True)
++    user_id = Column(
++        Integer, ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
++    )
++
++    # What the client declared when opening the session. The final object is
++    # verified against `size` on completion.
++    filename = Column(String(255), nullable=False)
++    size = Column(BigInteger, nullable=False)
++    content_type = Column(String(255), nullable=True)
++    chunk_size = Column(Integer, nullable=False)
++    total_parts = Column(Integer, nullable=False)
++
++    # Where the bytes live.
++    bucket = Column(String(255), nullable=False)
++    object_name = Column(String(500), nullable=False)
++    s3_upload_id = Column(String(512), nullable=True)   # cleared once completed/aborted
++
++    status = Column(Enum(UploadStatus), default=UploadStatus.PENDING, nullable=False, index=True)
++
++    # Set by /pipeline/submit. Deleting the job (retention, failed-cleanup)
++    # removes the session row with it; the object itself is removed by the
++    # same code that removes the job's other input objects.
++    job_id = Column(
++        String(255), ForeignKey("jobs.job_id", ondelete="CASCADE"), index=True, nullable=True
++    )
++
++    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False, index=True)
++    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
++    completed_at = Column(DateTime(timezone=True), nullable=True)
++
++    parts = relationship(
++        "UploadPart", back_populates="session", cascade="all, delete-orphan", passive_deletes=True
++    )
++
++    def __repr__(self) -> str:
++        return f"<UploadSession(id={self.id}, file={self.filename}, status={self.status.value})>"
++
++
++class UploadPart(Base):
++    """
++    One received part. A separate table (not a JSON column on the session) so
++    that parts uploaded in parallel are recorded with independent inserts and
++    never overwrite each other.
++    """
++    __tablename__ = "upload_parts"
++
++    upload_id = Column(
++        String(32), ForeignKey("upload_sessions.id", ondelete="CASCADE"), primary_key=True
++    )
++    part_number = Column(Integer, primary_key=True)
++    size = Column(Integer, nullable=False)
++    etag = Column(String(255), nullable=False)
++    received_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
++
++    session = relationship("UploadSession", back_populates="parts")
+diff --git a/backend/app/services/upload_service.py b/backend/app/services/upload_service.py
+new file mode 100644
+index 0000000..79c66a6
+--- /dev/null
++++ b/backend/app/services/upload_service.py
+@@ -0,0 +1,455 @@
++# backend/app/services/upload_service.py
++"""
++Chunked (resumable) uploads of pipeline input files.
++
++Flow, as seen from the client (see api/v1/endpoints/uploads.py):
++
++    POST   /uploads                     declare {filename, size}  -> upload_id, chunk_size, total_parts
++    PUT    /uploads/{id}/parts/{n}      raw bytes of part n (1-based)
++    GET    /uploads/{id}                which parts have arrived (for resuming)
++    POST   /uploads/{id}/complete       assemble + verify size
++    DELETE /uploads/{id}                abort
++    POST   /pipeline/submit             references completed upload_ids
++
++Each session is one S3 multipart upload in the input bucket under
++<UPLOAD_OBJECT_PREFIX>/<upload_id>/<filename>. Parts are forwarded to storage
++as they arrive, so the backend never holds more than one part per request in
++memory. The DB (UploadSession / UploadPart) is the source of truth for which
++parts exist and their ETags: SeaweedFS's ListParts lists a re-uploaded part
++twice, so it is not used for bookkeeping.
++
++The per-file size limit (MAX_UPLOAD_SIZE) is enforced twice: against the
++declared size when the session is opened (so an oversized file is rejected
++before a single byte is sent) and against the bytes actually received.
++
++This module uses boto3 because minio-py keeps its multipart primitives
++private. StorageService (minio-py) is untouched and still serves everything
++else.
++"""
++
++import logging
++import math
++import re
++import secrets
++from datetime import datetime, timedelta, timezone
++from typing import BinaryIO, Dict, List, Optional, Union
++
++import boto3
++from botocore.client import Config as BotoConfig
++from botocore.exceptions import ClientError
++from sqlalchemy import func
++from sqlalchemy.orm import Session
++
++from app.core.config import settings
++from app.core.filesize import format_size
++from app.models.upload_session import UploadPart, UploadSession, UploadStatus
++
++logger = logging.getLogger(__name__)
++
++# S3 allows at most 10,000 parts per multipart upload.
++S3_MAX_PARTS = 10_000
++
++
++# ─────────────────────────────────────────────────────────────────────────────
++# Errors — the endpoint layer maps these to HTTP statuses
++# ─────────────────────────────────────────────────────────────────────────────
++
++class UploadError(Exception):
++    """Base class; `status_code` is the HTTP status the endpoint should return."""
++    status_code = 400
++
++    def __init__(self, detail: str):
++        super().__init__(detail)
++        self.detail = detail
++
++
++class UploadNotFound(UploadError):
++    status_code = 404
++
++
++class UploadTooLarge(UploadError):
++    status_code = 413
++
++
++class UploadConflict(UploadError):
++    """Operation does not fit the session's current state."""
++    status_code = 409
++
++
++class UploadStorageError(UploadError):
++    status_code = 502
++
++
++# ─────────────────────────────────────────────────────────────────────────────
++# S3 client
++# ─────────────────────────────────────────────────────────────────────────────
++
++_s3_client = None
++
++
++def get_s3_client():
++    """boto3 S3 client for the same endpoint/credentials StorageService uses."""
++    global _s3_client
++    if _s3_client is None:
++        scheme = "https" if settings.MINIO_SECURE else "http"
++        _s3_client = boto3.client(
++            "s3",
++            endpoint_url=f"{scheme}://{settings.MINIO_ENDPOINT}",
++            aws_access_key_id=settings.MINIO_ACCESS_KEY,
++            aws_secret_access_key=settings.MINIO_SECRET_KEY,
++            region_name="us-east-1",
++            config=BotoConfig(
++                s3={"addressing_style": "path"},   # SeaweedFS / MinIO need path-style
++                retries={"max_attempts": 3, "mode": "standard"},
++            ),
++        )
++    return _s3_client
++
++
++def _s3_error_code(e: ClientError) -> str:
++    return (e.response or {}).get("Error", {}).get("Code", "")
++
++
++# ─────────────────────────────────────────────────────────────────────────────
++# Helpers
++# ─────────────────────────────────────────────────────────────────────────────
++
++_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
++
++
++def sanitize_filename(filename: str) -> str:
++    """Basename only, no path separators or exotic characters, length-capped."""
++    name = filename.replace("\\", "/").rsplit("/", 1)[-1].strip()
++    name = _SAFE_NAME_RE.sub("_", name).strip("._") or "upload"
++    return name[:200]
++
++
++def validate_extension(filename: str) -> bool:
++    if not filename or "." not in filename:
++        return False
++    return filename.rsplit(".", 1)[1].lower() in settings.ALLOWED_EXTENSIONS
++
++
++def expected_part_size(session: UploadSession, part_number: int) -> int:
++    """Exact size part `part_number` must have (all parts full, last one the remainder)."""
++    if part_number < session.total_parts:
++        return session.chunk_size
++    return session.size - session.chunk_size * (session.total_parts - 1)
++
++
++def _utcnow() -> datetime:
++    return datetime.now(timezone.utc)
++
++
++# ─────────────────────────────────────────────────────────────────────────────
++# Service
++# ─────────────────────────────────────────────────────────────────────────────
++
++class UploadService:
++    def __init__(self, db: Session, s3=None):
++        self.db = db
++        self.s3 = s3 or get_s3_client()
++
++    # ── lookup ────────────────────────────────────────────────────────────
++
++    def get_session(self, upload_id: str, user_id: Optional[int] = None) -> UploadSession:
++        """Fetch a session; with `user_id`, only if it belongs to that user."""
++        session = self.db.get(UploadSession, upload_id)
++        if session is None or (user_id is not None and session.user_id != user_id):
++            raise UploadNotFound(f"Upload session {upload_id} not found")
++        return session
++
++    def received_parts(self, session: UploadSession) -> List[int]:
++        rows = (
++            self.db.query(UploadPart.part_number)
++            .filter(UploadPart.upload_id == session.id)
++            .order_by(UploadPart.part_number)
++            .all()
++        )
++        return [r[0] for r in rows]
++
++    def received_bytes(self, session: UploadSession) -> int:
++        total = (
++            self.db.query(func.coalesce(func.sum(UploadPart.size), 0))
++            .filter(UploadPart.upload_id == session.id)
++            .scalar()
++        )
++        return int(total or 0)
++
++    def describe(self, session: UploadSession) -> Dict:
++        """JSON-friendly state of a session (what GET /uploads/{id} returns)."""
++        return {
++            "upload_id": session.id,
++            "filename": session.filename,
++            "size": session.size,
++            "chunk_size": session.chunk_size,
++            "total_parts": session.total_parts,
++            "received_parts": self.received_parts(session),
++            "received_bytes": self.received_bytes(session),
++            "status": session.status.value,
++            "job_id": session.job_id,
++        }
++
++    # ── create ────────────────────────────────────────────────────────────
++
++    def create_session(
++        self,
++        user_id: int,
++        filename: str,
++        size: int,
++        content_type: Optional[str] = None,
++    ) -> UploadSession:
++        if size <= 0:
++            raise UploadError("File size must be a positive number of bytes")
++        if size > settings.MAX_UPLOAD_SIZE:
++            raise UploadTooLarge(
++                f"File '{filename}' is too large ({format_size(size)}). "
++                f"Maximum per file: {settings.MAX_UPLOAD_SIZE_HUMAN}"
++            )
++        safe_name = sanitize_filename(filename)
++        if not validate_extension(safe_name):
++            raise UploadError(
++                f"Invalid file type for '{filename}'. Allowed: {', '.join(settings.ALLOWED_EXTENSIONS)}"
++            )
++
++        chunk_size = settings.UPLOAD_CHUNK_SIZE
++        total_parts = max(1, math.ceil(size / chunk_size))
++        if total_parts > S3_MAX_PARTS:
++            # Only reachable if MAX_UPLOAD_SIZE / UPLOAD_CHUNK_SIZE is misconfigured.
++            raise UploadError(
++                f"File would need {total_parts} parts; the storage limit is {S3_MAX_PARTS}. "
++                f"Increase UPLOAD_CHUNK_SIZE."
++            )
++
++        upload_id = secrets.token_hex(16)
++        bucket = settings.MINIO_INPUT_BUCKET
++        object_name = f"{settings.UPLOAD_OBJECT_PREFIX}/{upload_id}/{safe_name}"
++
++        try:
++            resp = self.s3.create_multipart_upload(
++                Bucket=bucket,
++                Key=object_name,
++                ContentType=content_type or "application/octet-stream",
++            )
++        except ClientError as e:
++            logger.error(f"create_multipart_upload failed for {bucket}/{object_name}: {e}")
++            raise UploadStorageError(f"Storage refused to open the upload: {_s3_error_code(e)}")
++
++        session = UploadSession(
++            id=upload_id,
++            user_id=user_id,
++            filename=safe_name,
++            size=size,
++            content_type=content_type,
++            chunk_size=chunk_size,
++            total_parts=total_parts,
++            bucket=bucket,
++            object_name=object_name,
++            s3_upload_id=resp["UploadId"],
++            status=UploadStatus.PENDING,
++        )
++        self.db.add(session)
++        self.db.commit()
++        self.db.refresh(session)
++        logger.info(
++            f"Upload session {upload_id} opened: {safe_name}, {format_size(size)}, "
++            f"{total_parts} part(s) of {format_size(chunk_size)} (user {user_id})"
++        )
++        return session
++
++    # ── parts ─────────────────────────────────────────────────────────────
++
++    def upload_part(
++        self,
++        session: UploadSession,
++        part_number: int,
++        body: Union[bytes, bytearray, BinaryIO],
++        body_size: int,
++    ) -> UploadPart:
++        """
++        Store one part. `body_size` must match the part's expected size exactly,
++        which also keeps the sum of parts equal to the declared file size.
++        Re-sending a part replaces it (idempotent retries).
++        """
++        if session.status != UploadStatus.PENDING:
++            raise UploadConflict(f"Upload {session.id} is {session.status.value}; parts can no longer be added")
++        if part_number < 1 or part_number > session.total_parts:
++            raise UploadError(f"Part number must be between 1 and {session.total_parts}")
++
++        expected = expected_part_size(session, part_number)
++        if body_size != expected:
++            raise UploadError(
++                f"Part {part_number} of {session.filename} must be {expected} bytes, got {body_size}"
++            )
++
++        try:
++            resp = self.s3.upload_part(
++                Bucket=session.bucket,
++                Key=session.object_name,
++                UploadId=session.s3_upload_id,
++                PartNumber=part_number,
++                Body=bytes(body) if isinstance(body, bytearray) else body,
++                ContentLength=body_size,
++            )
++        except ClientError as e:
++            code = _s3_error_code(e)
++            logger.error(f"upload_part {part_number} failed for upload {session.id}: {e}")
++            if code == "NoSuchUpload":
++                raise UploadConflict("The storage-side upload no longer exists; start the upload again")
++            raise UploadStorageError(f"Storage rejected part {part_number}: {code}")
++
++        part = self.db.get(UploadPart, (session.id, part_number))
++        if part is None:
++            part = UploadPart(upload_id=session.id, part_number=part_number)
++            self.db.add(part)
++        part.size = body_size
++        part.etag = resp["ETag"]
++        part.received_at = _utcnow()
++        self.db.commit()
++        return part
++
++    # ── complete / abort ──────────────────────────────────────────────────
++
++    def complete(self, session: UploadSession) -> UploadSession:
++        if session.status == UploadStatus.COMPLETED:
++            return session  # idempotent
++        if session.status != UploadStatus.PENDING:
++            raise UploadConflict(f"Upload {session.id} is {session.status.value}")
++
++        parts = (
++            self.db.query(UploadPart)
++            .filter(UploadPart.upload_id == session.id)
++            .order_by(UploadPart.part_number)
++            .all()
++        )
++        have = {p.part_number for p in parts}
++        missing = [n for n in range(1, session.total_parts + 1) if n not in have]
++        if missing:
++            shown = ", ".join(str(n) for n in missing[:10]) + (" …" if len(missing) > 10 else "")
++            raise UploadConflict(f"Upload {session.id} is missing {len(missing)} part(s): {shown}")
++
++        try:
++            self.s3.complete_multipart_upload(
++                Bucket=session.bucket,
++                Key=session.object_name,
++                UploadId=session.s3_upload_id,
++                MultipartUpload={
++                    "Parts": [{"PartNumber": p.part_number, "ETag": p.etag} for p in parts]
++                },
++            )
++            head = self.s3.head_object(Bucket=session.bucket, Key=session.object_name)
++        except ClientError as e:
++            logger.error(f"complete_multipart_upload failed for upload {session.id}: {e}")
++            raise UploadStorageError(f"Storage could not assemble the file: {_s3_error_code(e)}")
++
++        actual = int(head["ContentLength"])
++        if actual != session.size:
++            # Should be impossible given the per-part size checks; refuse rather
++            # than hand the pipeline a truncated file.
++            logger.error(
++                f"Upload {session.id}: assembled object is {actual} bytes, declared {session.size}"
++            )
++            self._delete_object(session)
++            session.status = UploadStatus.PENDING
++            raise UploadConflict(
++                f"Assembled file is {actual} bytes but {session.size} were declared; upload again"
++            )
++
++        session.status = UploadStatus.COMPLETED
++        session.s3_upload_id = None
++        session.completed_at = _utcnow()
++        self.db.commit()
++        logger.info(f"Upload session {session.id} completed: {session.object_name} ({format_size(actual)})")
++        return session
++
++    def abort(self, session: UploadSession) -> None:
++        """Discard a session and whatever it stored. Attached sessions belong to a job and are refused."""
++        if session.status == UploadStatus.ATTACHED:
++            raise UploadConflict(f"Upload {session.id} is already used by job {session.job_id}")
++        self._discard_storage(session)
++        self.db.delete(session)
++        self.db.commit()
++        logger.info(f"Upload session {session.id} aborted")
++
++    # ── submit side ───────────────────────────────────────────────────────
++
++    def attach_to_job(self, session: UploadSession, job_id: str) -> UploadSession:
++        """Mark a completed session as consumed by `job_id`."""
++        if session.status != UploadStatus.COMPLETED:
++            raise UploadConflict(
++                f"Upload {session.id} ({session.filename}) is {session.status.value}, "
++                f"it must be completed before it can be submitted"
++            )
++        session.status = UploadStatus.ATTACHED
++        session.job_id = job_id
++        self.db.commit()
++        return session
++
++    # ── housekeeping ──────────────────────────────────────────────────────
++
++    def cleanup_stale(self, max_age_hours: Optional[int] = None, limit: int = 100) -> Dict[str, int]:
++        """
++        Remove sessions nobody will finish: pending ones (multipart upload
++        aborted) and completed ones never attached to a job (object deleted),
++        both older than UPLOAD_SESSION_MAX_AGE_HOURS. Attached sessions are
++        owned by their job and go away with it (FK ON DELETE CASCADE).
++        """
++        hours = settings.UPLOAD_SESSION_MAX_AGE_HOURS if max_age_hours is None else max_age_hours
++        cutoff = _utcnow() - timedelta(hours=hours)
++        stale = (
++            self.db.query(UploadSession)
++            .filter(
++                UploadSession.status.in_([UploadStatus.PENDING, UploadStatus.COMPLETED]),
++                UploadSession.updated_at < cutoff,
++            )
++            .order_by(UploadSession.updated_at)
++            .limit(limit)
++            .all()
++        )
++        summary = {"found": len(stale), "removed": 0, "errors": 0}
++        for session in stale:
++            try:
++                self._discard_storage(session)
++                self.db.delete(session)
++                self.db.commit()
++                summary["removed"] += 1
++                logger.info(f"Stale upload session {session.id} ({session.status.value}) removed")
++            except Exception as e:  # keep going; retried on the next run
++                self.db.rollback()
++                summary["errors"] += 1
++                logger.warning(f"Could not remove stale upload session {session.id}: {e}")
++        return summary
++
++    # ── storage internals ─────────────────────────────────────────────────
++
++    def _discard_storage(self, session: UploadSession) -> None:
++        if session.status == UploadStatus.PENDING and session.s3_upload_id:
++            try:
++                self.s3.abort_multipart_upload(
++                    Bucket=session.bucket, Key=session.object_name, UploadId=session.s3_upload_id
++                )
++            except ClientError as e:
++                if _s3_error_code(e) != "NoSuchUpload":
++                    raise
++        else:
++            self._delete_object(session)
++
++    def _delete_object(self, session: UploadSession) -> None:
++        try:
++            self.s3.delete_object(Bucket=session.bucket, Key=session.object_name)
++        except ClientError as e:
++            if _s3_error_code(e) not in ("NoSuchKey", "404"):
++                raise
++
++
++def cleanup_stale_uploads() -> None:
++    """Entry point for FastAPI BackgroundTasks: own DB session, never raises."""
++    from app.db.session import SessionLocal
++
++    db = SessionLocal()
++    try:
++        UploadService(db).cleanup_stale()
++    except Exception as e:
++        logger.warning(f"cleanup_stale_uploads failed: {e}")
++    finally:
++        db.close()
+diff --git a/backend/requirements.txt b/backend/requirements.txt
+index 2a99822..1720f32 100644
+--- a/backend/requirements.txt
++++ b/backend/requirements.txt
+@@ -8,6 +8,7 @@ alembic==1.12.1
+ redis==5.0.1
+ celery==5.3.4
+ minio==7.2.0
++boto3==1.34.69
+ python-multipart==0.0.6
+ python-jose[cryptography]==3.3.0
+ passlib[bcrypt]==1.7.4
+diff --git a/docker-compose.yml b/docker-compose.yml
+index f232c84..e893dec 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -176,10 +176,11 @@ services:
+       dockerfile: Dockerfile
+     container_name: pipeline_frontend
+     environment:
+-      # Single upload limit for the whole stack, defined in the root .env.
+-      # nginx derives client_max_body_size from it at container start
+-      # (frontend/docker-entrypoint.d/10-upload-limit.envsh).
+-      MAX_UPLOAD_SIZE: "${MAX_UPLOAD_SIZE:?set MAX_UPLOAD_SIZE in .env, e.g. 500 MB}"
++      # Part size of the chunked upload API (same value the backend uses, from
++      # the root .env; default 64 MB). nginx derives client_max_body_size from
++      # it at container start (frontend/docker-entrypoint.d/10-upload-limit.envsh).
++      # The per-file limit MAX_UPLOAD_SIZE is enforced by the backend only.
++      UPLOAD_CHUNK_SIZE: "${UPLOAD_CHUNK_SIZE:-64 MB}"
+     ports:
+       - "80:80"
+       - "443:443"
+diff --git a/frontend/Dockerfile b/frontend/Dockerfile
+index 167539a..c4c8b01 100644
+--- a/frontend/Dockerfile
++++ b/frontend/Dockerfile
+@@ -18,7 +18,7 @@ COPY --from=builder /app/dist /usr/share/nginx/html
+ COPY nginx.conf.template /etc/nginx/templates/default.conf.template
+ ENV NGINX_ENVSUBST_FILTER="^NGINX_"
+ 
+-# Derives NGINX_CLIENT_MAX_BODY_SIZE from MAX_UPLOAD_SIZE (project-root .env,
++# Derives NGINX_CLIENT_MAX_BODY_SIZE from UPLOAD_CHUNK_SIZE (project-root .env,
+ # passed through docker-compose). Runs before 20-envsubst-on-templates.sh.
+ COPY docker-entrypoint.d/10-upload-limit.envsh /docker-entrypoint.d/10-upload-limit.envsh
+ RUN chmod +x /docker-entrypoint.d/10-upload-limit.envsh
+diff --git a/frontend/docker-entrypoint.d/10-upload-limit.envsh b/frontend/docker-entrypoint.d/10-upload-limit.envsh
+index 2c9efc9..7453f07 100755
+--- a/frontend/docker-entrypoint.d/10-upload-limit.envsh
++++ b/frontend/docker-entrypoint.d/10-upload-limit.envsh
+@@ -2,25 +2,26 @@
+ # frontend/docker-entrypoint.d/10-upload-limit.envsh
+ #
+ # Sourced by the nginx image entrypoint before 20-envsubst-on-templates.sh.
+-# Derives NGINX_CLIENT_MAX_BODY_SIZE from MAX_UPLOAD_SIZE, the single upload
+-# limit configured in the project-root .env and passed in by docker-compose.
++# Derives NGINX_CLIENT_MAX_BODY_SIZE from UPLOAD_CHUNK_SIZE (project-root
++# .env, passed in by docker-compose).
+ #
+-# MAX_UPLOAD_SIZE is a per-file limit ("500 MB", "3 GB", "1.5 GiB" or bytes;
+-# binary units, same as the backend parser in app/core/filesize.py). The
+-# current /pipeline/submit endpoint sends R1 and R2 in ONE multipart request,
+-# so the request-body limit nginx enforces is 2 x MAX_UPLOAD_SIZE plus a small
+-# allowance for form fields and multipart boundaries.
++# Files are uploaded in parts of UPLOAD_CHUNK_SIZE bytes, one request each
++# (PUT /api/v1/uploads/{id}/parts/{n}), so the largest request body nginx has
++# to admit is one part plus a little slack. The per-file limit
++# (MAX_UPLOAD_SIZE) is enforced by the backend and never reaches nginx.
++# Same size syntax as the backend parser (app/core/filesize.py): "64 MB",
++# "128MiB" or bytes; binary units.
+ 
+ set -e
+ 
+-_raw="${MAX_UPLOAD_SIZE:-100 MB}"
++_raw="${UPLOAD_CHUNK_SIZE:-64 MB}"
+ 
+ # Split "<number><unit>" — tolerate spaces and lowercase, allow one decimal.
+ _num=$(printf '%s' "$_raw" | sed -n 's/^[[:space:]]*\([0-9][0-9]*\(\.[0-9]*\)\{0,1\}\)[[:space:]]*\([A-Za-z]*\)[[:space:]]*$/\1/p')
+ _unit=$(printf '%s' "$_raw" | sed -n 's/^[[:space:]]*\([0-9][0-9]*\(\.[0-9]*\)\{0,1\}\)[[:space:]]*\([A-Za-z]*\)[[:space:]]*$/\3/p' | tr '[:lower:]' '[:upper:]')
+ 
+ if [ -z "$_num" ]; then
+-    echo "10-upload-limit.envsh: cannot parse MAX_UPLOAD_SIZE='$_raw' (expected e.g. '500 MB')" >&2
++    echo "10-upload-limit.envsh: cannot parse UPLOAD_CHUNK_SIZE='$_raw' (expected e.g. '64 MB')" >&2
+     exit 1
+ fi
+ 
+@@ -31,16 +32,16 @@ case "$_unit" in
+     G|GB|GIB)    _mult=1073741824 ;;
+     T|TB|TIB)    _mult=1099511627776 ;;
+     *)
+-        echo "10-upload-limit.envsh: unknown unit '$_unit' in MAX_UPLOAD_SIZE='$_raw' (use B, KB, MB, GB, TB)" >&2
++        echo "10-upload-limit.envsh: unknown unit '$_unit' in UPLOAD_CHUNK_SIZE='$_raw' (use B, KB, MB, GB, TB)" >&2
+         exit 1 ;;
+ esac
+ 
+ # awk handles the optional decimal part; result is whole bytes.
+ _bytes=$(awk -v n="$_num" -v m="$_mult" 'BEGIN { printf "%.0f", n * m }')
+ 
+-# Two files per request + 16 MiB for the rest of the form.
+-_slack=16777216
+-NGINX_CLIENT_MAX_BODY_SIZE=$(awk -v b="$_bytes" -v s="$_slack" 'BEGIN { printf "%.0f", 2 * b + s }')
++# One part per request + 1 MiB slack (JSON bodies of the other endpoints are tiny).
++_slack=1048576
++NGINX_CLIENT_MAX_BODY_SIZE=$(awk -v b="$_bytes" -v s="$_slack" 'BEGIN { printf "%.0f", b + s }')
+ export NGINX_CLIENT_MAX_BODY_SIZE
+ 
+-echo "10-upload-limit.envsh: MAX_UPLOAD_SIZE='$_raw' -> $_bytes bytes per file; client_max_body_size=$NGINX_CLIENT_MAX_BODY_SIZE"
++echo "10-upload-limit.envsh: UPLOAD_CHUNK_SIZE='$_raw' -> $_bytes bytes per part; client_max_body_size=$NGINX_CLIENT_MAX_BODY_SIZE"
+diff --git a/frontend/nginx.conf.template b/frontend/nginx.conf.template
+index e1c8303..08ad3a1 100644
+--- a/frontend/nginx.conf.template
++++ b/frontend/nginx.conf.template
+@@ -5,9 +5,11 @@
+ # (NGINX_ENVSUBST_FILTER in the Dockerfile), so nginx's own $host, $uri, ...
+ # are left alone.
+ #
+-# NGINX_CLIENT_MAX_BODY_SIZE is derived from MAX_UPLOAD_SIZE (project-root
++# NGINX_CLIENT_MAX_BODY_SIZE is derived from UPLOAD_CHUNK_SIZE (project-root
+ # .env) by docker-entrypoint.d/10-upload-limit.envsh — do not hardcode a
+-# size here.
++# size here. Files reach the backend as parts of that size (one PUT each,
++# see /api/v1/uploads/), so no request ever carries a whole file and the
++# per-file limit (MAX_UPLOAD_SIZE) is enforced by the backend, not here.
+ 
+ server {
+     listen 80;
+@@ -22,6 +24,20 @@ server {
+         return 301 https://pandoradb.org$request_uri;
+     }
+ 
++    # Chunked upload parts: stream straight to the backend instead of
++    # spooling every part to nginx's temp dir first.
++    location /api/v1/uploads/ {
++        proxy_pass http://backend:8000/api/v1/uploads/;
++        proxy_set_header Host $host;
++        proxy_set_header X-Real-IP $remote_addr;
++        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
++        proxy_set_header X-Forwarded-Proto $scheme;
++        proxy_request_buffering off;
++        proxy_http_version 1.1;
++        proxy_read_timeout 600s;
++        proxy_send_timeout 600s;
++    }
++
+     location /api/ {
+         proxy_pass http://backend:8000/api/;
+         proxy_set_header Host $host;
+@@ -64,6 +80,20 @@ server {
+         try_files $uri $uri/ /index.html;
+     }
+ 
++    # Chunked upload parts: stream straight to the backend instead of
++    # spooling every part to nginx's temp dir first.
++    location /api/v1/uploads/ {
++        proxy_pass http://backend:8000/api/v1/uploads/;
++        proxy_set_header Host $host;
++        proxy_set_header X-Real-IP $remote_addr;
++        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
++        proxy_set_header X-Forwarded-Proto $scheme;
++        proxy_request_buffering off;
++        proxy_http_version 1.1;
++        proxy_read_timeout 600s;
++        proxy_send_timeout 600s;
++    }
++
+     location /api/ {
+         proxy_pass http://backend:8000/api/;
+         proxy_set_header Host $host;
+diff --git a/frontend/src/i18n/en.ts b/frontend/src/i18n/en.ts
+index de5cb33..bb63e01 100644
+--- a/frontend/src/i18n/en.ts
++++ b/frontend/src/i18n/en.ts
+@@ -77,6 +77,8 @@ export const en = {
+   'submit.uploading.oneFile': 'file',
+   'submit.uploading.twoFiles': '2 files',
+   'submit.submitting': 'Submitting to pipeline...',
++  'submit.uploadedBytes': '{loaded} of {total}',
++  'submit.cancelUpload': 'Cancel upload',
+   'submit.success': 'Pipeline submitted successfully!',
+   'submit.taskId': 'Task ID: {id}',
+   'submit.fixFollowing': 'Please fix the following:',
+diff --git a/frontend/src/i18n/ru.ts b/frontend/src/i18n/ru.ts
+index a5730f3..466b88e 100644
+--- a/frontend/src/i18n/ru.ts
++++ b/frontend/src/i18n/ru.ts
+@@ -76,6 +76,8 @@ export const ru: Record<TranslationKey, string> = {
+   'submit.uploading.oneFile': 'файл',
+   'submit.uploading.twoFiles': '2 файла',
+   'submit.submitting': 'Отправка в пайплайн...',
++  'submit.uploadedBytes': '{loaded} из {total}',
++  'submit.cancelUpload': 'Отменить загрузку',
+   'submit.success': 'Пайплайн успешно запущен!',
+   'submit.taskId': 'ID задачи: {id}',
+   'submit.fixFollowing': 'Исправьте следующее:',
+diff --git a/frontend/src/pages/SubmitPipeline.tsx b/frontend/src/pages/SubmitPipeline.tsx
+index 1001069..0ccda30 100644
+--- a/frontend/src/pages/SubmitPipeline.tsx
++++ b/frontend/src/pages/SubmitPipeline.tsx
+@@ -1,5 +1,5 @@
+ // frontend/src/pages/SubmitPipeline.tsx
+-import React, { useState, useEffect } from 'react';
++import React, { useState, useEffect, useRef } from 'react';
+ import { FileUploader } from '../components/pipeline/FileUploader';
+ import { ParameterInput } from '../components/pipeline/ParameterInput';
+ import { ProgressBar } from '../components/monitoring/ProgressBar';
+@@ -8,6 +8,7 @@ import { getHostGenomes, HostGenome } from '../services/api';
+ import { validators } from '../services/validation';
+ import { useUploadLimits } from '../hooks/useUploadLimits';
+ import { formatBytes } from '../utils/helpers';
++import { UploadAborted } from '../services/upload';
+ import { PipelineParameters } from '../types/pipeline';
+ import { CheckCircle, AlertTriangle } from 'lucide-react';
+ import { useI18n } from '../i18n';
+@@ -37,7 +38,10 @@ const SubmitPipeline: React.FC<SubmitPipelineProps> = ({ setCurrentPage, setGlob
+   const [isSubmitting, setIsSubmitting] = useState(false);
+   const [taskId, setTaskId] = useState<string | null>(null);
+   const [progress, setProgress] = useState(0);
++  const [uploaded, setUploaded] = useState<{ loaded: number; total: number } | null>(null);
+   const [status, setStatus] = useState<string | null>(null);
++  // Lets the Cancel button stop an upload in flight (the server-side session is dropped too).
++  const abortRef = useRef<AbortController | null>(null);
+   const [errors, setErrors] = useState<string[]>([]);
+   const [hostGenomes, setHostGenomes] = useState<HostGenome[]>([]);
+   const [selectedHost, setSelectedHost] = useState<string>('');
+@@ -161,18 +165,26 @@ const SubmitPipeline: React.FC<SubmitPipelineProps> = ({ setCurrentPage, setGlob
+     setIsSubmitting(true);
+     setStatus('uploading');
+     setErrors([]);
+-
+-    for (let i = 0; i <= 100; i += 10) {
+-      setProgress(i);
+-      await new Promise((resolve) => setTimeout(resolve, 80));
+-    }
++    setProgress(0);
++    setUploaded(null);
++
++    const controller = new AbortController();
++    abortRef.current = controller;
++    const uploadOpts = {
++      signal: controller.signal,
++      onProgress: (p: { loaded: number; total: number }) => {
++        setUploaded(p);
++        setProgress(p.total > 0 ? Math.round((p.loaded / p.total) * 100) : 0);
++        if (p.loaded >= p.total) setStatus('submitting');
++      },
++    };
+ 
+     try {
+       let result;
+       if (readMode === 'paired' && fileR1 && fileR2) {
+-        result = await api.submitPipelinePaired(fileR1, fileR2, parameters);
++        result = await api.submitPipelinePaired(fileR1, fileR2, parameters, uploadOpts);
+       } else if (singleFile) {
+-        result = await api.submitPipeline(singleFile, parameters);
++        result = await api.submitPipeline(singleFile, parameters, uploadOpts);
+       } else {
+         throw new Error(t('submit.err.noFiles'));
+       }
+@@ -183,14 +195,24 @@ const SubmitPipeline: React.FC<SubmitPipelineProps> = ({ setCurrentPage, setGlob
+ 
+       setTimeout(() => setCurrentPage('monitor'), 2000);
+     } catch (error: any) {
+-      setStatus('error');
+-      // Backend `detail` passes through as-is (English by design).
+-      setErrors([error.message || t('submit.err.failed')]);
++      if (error instanceof UploadAborted) {
++        setStatus(null);
++        setErrors([]);
++      } else {
++        setStatus('error');
++        // Backend `detail` passes through as-is (English by design).
++        setErrors([error.message || t('submit.err.failed')]);
++      }
+     } finally {
++      abortRef.current = null;
+       setIsSubmitting(false);
+     }
+   };
+ 
++  const handleCancel = () => {
++    abortRef.current?.abort();
++  };
++
+   const modeButtonClass = (active: boolean) =>
+     `p-4 rounded-lg border-2 text-left transition-all ${
+       active
+@@ -275,16 +297,37 @@ const SubmitPipeline: React.FC<SubmitPipelineProps> = ({ setCurrentPage, setGlob
+ 
+             {/* ── Progress ───────────────────────────────────────── */}
+             {isSubmitting && (
+-              <ProgressBar
+-                progress={progress}
+-                label={
+-                  status === 'uploading'
+-                    ? t('submit.uploading', {
+-                        what: t(readMode === 'paired' ? 'submit.uploading.twoFiles' : 'submit.uploading.oneFile'),
+-                      })
+-                    : t('submit.submitting')
+-                }
+-              />
++              <div className="space-y-2">
++                <ProgressBar
++                  progress={progress}
++                  label={
++                    status === 'uploading'
++                      ? t('submit.uploading', {
++                          what: t(readMode === 'paired' ? 'submit.uploading.twoFiles' : 'submit.uploading.oneFile'),
++                        })
++                      : t('submit.submitting')
++                  }
++                />
++                <div className="flex items-center justify-between text-xs text-gray-500">
++                  <span>
++                    {uploaded
++                      ? t('submit.uploadedBytes', {
++                          loaded: formatBytes(uploaded.loaded, 1),
++                          total: formatBytes(uploaded.total, 1),
++                        })
++                      : ''}
++                  </span>
++                  {status === 'uploading' && (
++                    <button
++                      type="button"
++                      onClick={handleCancel}
++                      className="text-red-600 hover:text-red-700 underline"
++                    >
++                      {t('submit.cancelUpload')}
++                    </button>
++                  )}
++                </div>
++              </div>
+             )}
+ 
+             {/* ── Success ────────────────────────────────────────── */}
+diff --git a/frontend/src/services/api.ts b/frontend/src/services/api.ts
+index b90166e..dbf4a4e 100644
+--- a/frontend/src/services/api.ts
++++ b/frontend/src/services/api.ts
+@@ -6,57 +6,8 @@
+  * a relative URL.  No hardcoded IPs or hostnames needed.
+  */
+ 
+-import axios, { AxiosInstance } from 'axios';
+-
+-// ── API Base URL ───────────────────────────────────────────────
+-// Priority:
+-//   1. VITE_API_URL env var (if set at build time)
+-//   2. Relative URL "/api/v1" (works with nginx proxy on any host)
+-function getApiBaseUrl(): string {
+-  // Build-time env var override
+-  if (typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_URL) {
+-    const url = import.meta.env.VITE_API_URL;
+-    // Ensure it ends with /api/v1
+-    return url.endsWith('/api/v1') ? url : `${url}/api/v1`;
+-  }
+-
+-  // Dev server on port 3000 (Vite proxy handles /api)
+-  // Production nginx handles /api proxy
+-  // Both cases: use relative URL
+-  return '/api/v1';
+-}
+-
+-const API_BASE_URL = getApiBaseUrl();
+-
+-// Create axios instance
+-const axiosInstance: AxiosInstance = axios.create({
+-  baseURL: API_BASE_URL,
+-  timeout: 60000,
+-  headers: {
+-    'Content-Type': 'application/json',
+-  },
+-});
+-
+-axiosInstance.interceptors.request.use((config) => {
+-  const token = localStorage.getItem('authToken');
+-  if (token) {
+-    config.headers = config.headers || {};
+-    (config.headers as any).Authorization = `Bearer ${token}`;
+-  }
+-  return config;
+-});
+-
+-axiosInstance.interceptors.response.use(
+-  (response) => response,
+-  (error) => {
+-    if (error?.response?.status === 401) {
+-      localStorage.removeItem('authToken');
+-      localStorage.removeItem('user');
+-      window.location.reload();
+-    }
+-    return Promise.reject(error);
+-  }
+-);
++import axiosInstance from './axiosClient';
++import { uploadFileChunked, UploadOptions } from './upload';
+ 
+ // Types
+ export interface PipelineParameters {
+@@ -129,6 +80,8 @@ export interface UploadLimits {
+   maxUploadSize: number;
+   /** The same limit, formatted for display, e.g. "500 MB" */
+   maxUploadSizeHuman: string;
++  /** Part size used by the chunked upload API, bytes */
++  chunkSize: number;
+   allowedExtensions: string[];
+ }
+ 
+@@ -138,6 +91,7 @@ export async function getUploadLimits(): Promise<UploadLimits> {
+   return {
+     maxUploadSize: d.max_upload_size,
+     maxUploadSizeHuman: d.max_upload_size_human,
++    chunkSize: d.chunk_size,
+     allowedExtensions: d.allowed_extensions,
+   };
+ }
+@@ -145,61 +99,73 @@ export async function getUploadLimits(): Promise<UploadLimits> {
+ // Pipeline Functions
+ // ============================================================
+ 
++/** Role of an uploaded file in a submission. */
++export type SubmitRole = 'single' | 'R1' | 'R2';
++
++export interface SubmitFileRef {
++  upload_id: string;
++  role: SubmitRole;
++}
++
+ /**
+- * Submit a pipeline job with file upload
++ * Submit a pipeline job over files already uploaded through the chunked
++ * upload API (see services/upload.ts). Plain JSON — no file bytes here.
+  */
+-export async function submitPipeline(
+-  file: File,
++export async function submitPipelineUploaded(
++  files: SubmitFileRef[],
+   parameters: PipelineParameters = {}
+ ): Promise<SubmitResponse> {
+-  const formData = new FormData();
+-  formData.append('file', file);
+-  formData.append('parameters', JSON.stringify(parameters));
+-  formData.append('pipeline_type', parameters.pipeline_type || 'virus_identification');
+-  formData.append('priority', String(parameters.priority || 2));
+-
+-  const response = await axiosInstance.post('/pipeline/submit', formData, {
+-    headers: {
+-      'Content-Type': 'multipart/form-data',
+-    },
+-    timeout: 120000,
++  const { pipeline_type, priority, ...rest } = parameters;
++  const response = await axiosInstance.post('/pipeline/submit', {
++    files,
++    parameters: rest,
++    pipeline_type: pipeline_type || (files.length > 1 ? 'virus_annotation' : 'virus_identification'),
++    priority: priority || 2,
+   });
+ 
+   // Handle wrapped response format
+   if (response.data.success && response.data.data) {
+     return response.data.data;
+   }
+-  
+   return response.data;
+ }
+ 
+ /**
+- * Submit a pipeline job with paired-end FASTQ files (R1 + R2)
++ * Upload one file in chunks, then submit it.
++ * `opts.onProgress` reports upload bytes; `opts.signal` cancels the upload.
++ */
++export async function submitPipeline(
++  file: File,
++  parameters: PipelineParameters = {},
++  opts: UploadOptions = {}
++): Promise<SubmitResponse> {
++  const uploadId = await uploadFileChunked(file, opts);
++  return submitPipelineUploaded([{ upload_id: uploadId, role: 'single' }], parameters);
++}
++
++/**
++ * Upload paired-end FASTQ files (R1 + R2) in chunks, then submit them.
++ * Files go up one after the other; `onProgress` covers both (total = R1 + R2).
+  */
+ export async function submitPipelinePaired(
+   fileR1: File,
+   fileR2: File,
+-  parameters: PipelineParameters = {}
++  parameters: PipelineParameters = {},
++  opts: UploadOptions = {}
+ ): Promise<SubmitResponse> {
+-  const formData = new FormData();
+-  formData.append('file', fileR1);
+-  formData.append('file_r2', fileR2);
+-  formData.append('parameters', JSON.stringify(parameters));
+-  formData.append('pipeline_type', parameters.pipeline_type || 'virus_annotation');
+-  formData.append('priority', String(parameters.priority || 2));
+-
+-  const response = await axiosInstance.post('/pipeline/submit', formData, {
+-    headers: {
+-      'Content-Type': 'multipart/form-data',
+-    },
+-    timeout: 120000,
++  const total = fileR1.size + fileR2.size;
++  const r1Id = await uploadFileChunked(fileR1, {
++    ...opts,
++    onProgress: (p) => opts.onProgress?.({ loaded: p.loaded, total }),
+   });
+-
+-  if (response.data.success && response.data.data) {
+-    return response.data.data;
+-  }
+-
+-  return response.data;
++  const r2Id = await uploadFileChunked(fileR2, {
++    ...opts,
++    onProgress: (p) => opts.onProgress?.({ loaded: fileR1.size + p.loaded, total }),
++  });
++  return submitPipelineUploaded(
++    [{ upload_id: r1Id, role: 'R1' }, { upload_id: r2Id, role: 'R2' }],
++    parameters
++  );
+ }
+ 
+ /**
+@@ -307,6 +273,7 @@ const api = {
+   // Pipeline
+   submitPipeline,
+   submitPipelinePaired,
++  submitPipelineUploaded,
+   getPipelineTypes,
+   getUploadLimits,
+ 
+diff --git a/frontend/src/services/axiosClient.ts b/frontend/src/services/axiosClient.ts
+new file mode 100644
+index 0000000..f3d3516
+--- /dev/null
++++ b/frontend/src/services/axiosClient.ts
+@@ -0,0 +1,61 @@
++// frontend/src/services/axiosClient.ts
++/**
++ * The one axios instance every service shares. Lives in its own module so
++ * services/upload.ts and services/api.ts can both use it without importing
++ * each other. Interceptors are attached here, once (axios.create instances
++ * do not inherit anything from the global axios — nor from the window.fetch
++ * interceptor in services/http.ts, which only covers plain fetch() calls).
++ */
++import axios, { AxiosInstance } from 'axios';
++
++// ── API Base URL ───────────────────────────────────────────────
++// Priority:
++//   1. VITE_API_URL env var (if set at build time)
++//   2. Relative URL "/api/v1" (works with nginx proxy on any host)
++function getApiBaseUrl(): string {
++  // Build-time env var override
++  if (typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_URL) {
++    const url = import.meta.env.VITE_API_URL;
++    // Ensure it ends with /api/v1
++    return url.endsWith('/api/v1') ? url : `${url}/api/v1`;
++  }
++
++  // Dev server on port 3000 (Vite proxy handles /api)
++  // Production nginx handles /api proxy
++  // Both cases: use relative URL
++  return '/api/v1';
++}
++
++const API_BASE_URL = getApiBaseUrl();
++
++// Create axios instance
++const axiosInstance: AxiosInstance = axios.create({
++  baseURL: API_BASE_URL,
++  timeout: 60000,
++  headers: {
++    'Content-Type': 'application/json',
++  },
++});
++
++axiosInstance.interceptors.request.use((config) => {
++  const token = localStorage.getItem('authToken');
++  if (token) {
++    config.headers = config.headers || {};
++    (config.headers as any).Authorization = `Bearer ${token}`;
++  }
++  return config;
++});
++
++axiosInstance.interceptors.response.use(
++  (response) => response,
++  (error) => {
++    if (error?.response?.status === 401) {
++      localStorage.removeItem('authToken');
++      localStorage.removeItem('user');
++      window.location.reload();
++    }
++    return Promise.reject(error);
++  }
++);
++
++export default axiosInstance;
+diff --git a/frontend/src/services/upload.ts b/frontend/src/services/upload.ts
+new file mode 100644
+index 0000000..0fbfe0c
+--- /dev/null
++++ b/frontend/src/services/upload.ts
+@@ -0,0 +1,240 @@
++// frontend/src/services/upload.ts
++/**
++ * Chunked, resumable upload of one input file.
++ *
++ * Mirrors the backend API in backend/app/api/v1/endpoints/uploads.py:
++ *
++ *   POST   /uploads                    {filename, size, content_type} -> {upload_id, chunk_size, total_parts}
++ *   PUT    /uploads/{id}/parts/{n}     raw bytes of part n
++ *   GET    /uploads/{id}               {received_parts, status, ...}
++ *   POST   /uploads/{id}/complete
++ *   DELETE /uploads/{id}
++ *
++ * The browser never holds the file in memory: File.slice() hands each part to
++ * the request lazily. Parts go up a few at a time; a failed part is retried
++ * with backoff; if the page is reloaded mid-upload, the session id is kept in
++ * localStorage so the next attempt for the same file skips the parts that
++ * already arrived.
++ */
++import { AxiosError } from 'axios';
++import http from './axiosClient';
++
++export interface UploadProgress {
++  /** bytes confirmed or in flight (monotonic within one attempt) */
++  loaded: number;
++  total: number;
++}
++
++export interface UploadOptions {
++  onProgress?: (p: UploadProgress) => void;
++  signal?: AbortSignal;
++  /** parts uploaded concurrently (default 3) */
++  concurrency?: number;
++  /** attempts per part before giving up (default 5) */
++  maxAttempts?: number;
++}
++
++export interface UploadSessionInfo {
++  upload_id: string;
++  chunk_size: number;
++  total_parts: number;
++}
++
++export interface UploadState {
++  upload_id: string;
++  filename: string;
++  size: number;
++  chunk_size: number;
++  total_parts: number;
++  received_parts: number[];
++  received_bytes: number;
++  status: 'pending' | 'completed' | 'attached';
++}
++
++const RESUME_KEY_PREFIX = 'pandora.upload.';
++
++/** Identifies "the same file" across page loads well enough for resuming. */
++function fingerprint(file: File): string {
++  return `${RESUME_KEY_PREFIX}${file.name}|${file.size}|${file.lastModified}`;
++}
++
++function rememberSession(file: File, uploadId: string) {
++  try { localStorage.setItem(fingerprint(file), uploadId); } catch { /* storage unavailable: no resume */ }
++}
++
++function forgetSession(file: File) {
++  try { localStorage.removeItem(fingerprint(file)); } catch { /* ignore */ }
++}
++
++function rememberedSession(file: File): string | null {
++  try { return localStorage.getItem(fingerprint(file)); } catch { return null; }
++}
++
++export class UploadAborted extends Error {
++  constructor() { super('Upload cancelled'); this.name = 'UploadAborted'; }
++}
++
++/** Error message from a FastAPI `detail`, or the generic axios message. */
++function errorMessage(e: unknown): string {
++  const ax = e as AxiosError<any>;
++  const detail = ax?.response?.data?.detail;
++  if (typeof detail === 'string') return detail;
++  if (Array.isArray(detail)) return detail.map((d: any) => d.msg || JSON.stringify(d)).join('; ');
++  return (e as Error)?.message || 'Upload failed';
++}
++
++/** Retry only what can plausibly succeed on a second try. */
++function isRetryable(e: unknown): boolean {
++  const ax = e as AxiosError;
++  if (ax?.code === 'ERR_CANCELED') return false;
++  const status = ax?.response?.status;
++  if (status === undefined) return true;                 // network error / timeout
++  return status === 408 || status === 429 || status >= 500;
++}
++
++const sleep = (ms: number, signal?: AbortSignal) =>
++  new Promise<void>((resolve, reject) => {
++    const t = setTimeout(resolve, ms);
++    signal?.addEventListener('abort', () => { clearTimeout(t); reject(new UploadAborted()); }, { once: true });
++  });
++
++// ── API calls ───────────────────────────────────────────────────────────────
++
++async function createSession(file: File): Promise<UploadSessionInfo> {
++  const r = await http.post('/uploads', {
++    filename: file.name,
++    size: file.size,
++    content_type: file.type || undefined,
++  });
++  return r.data;
++}
++
++export async function getUploadState(uploadId: string): Promise<UploadState | null> {
++  try {
++    const r = await http.get(`/uploads/${uploadId}`);
++    return r.data;
++  } catch (e) {
++    if ((e as AxiosError)?.response?.status === 404) return null;
++    throw e;
++  }
++}
++
++export async function abortUpload(uploadId: string): Promise<void> {
++  try { await http.delete(`/uploads/${uploadId}`); } catch { /* best effort */ }
++}
++
++// ── the upload itself ───────────────────────────────────────────────────────
++
++/**
++ * Upload `file` and return the completed session's upload_id, ready to be
++ * passed to /pipeline/submit. Throws UploadAborted when `signal` fires
++ * (the session is deleted on the server), or an Error with the backend's
++ * message otherwise.
++ */
++export async function uploadFileChunked(file: File, opts: UploadOptions = {}): Promise<string> {
++  const { onProgress, signal, concurrency = 3, maxAttempts = 5 } = opts;
++  const checkAborted = () => { if (signal?.aborted) throw new UploadAborted(); };
++
++  // 1. Session: resume a remembered one if the server still has it pending,
++  //    otherwise open a new one (this is where a too-large file gets its 413).
++  let session: UploadSessionInfo | null = null;
++  let done = new Set<number>();
++  const remembered = rememberedSession(file);
++  if (remembered) {
++    const state = await getUploadState(remembered);
++    if (state && state.status === 'pending' && state.size === file.size) {
++      session = { upload_id: state.upload_id, chunk_size: state.chunk_size, total_parts: state.total_parts };
++      done = new Set(state.received_parts);
++    } else {
++      forgetSession(file);
++    }
++  }
++  if (!session) {
++    try {
++      session = await createSession(file);
++    } catch (e) {
++      // e.g. 413 "File ... is too large" or 400 "Invalid file type": surface the backend's text
++      throw new Error(errorMessage(e));
++    }
++    rememberSession(file, session.upload_id);
++  }
++  checkAborted();
++
++  const { upload_id, chunk_size, total_parts } = session;
++  const partBytes = (n: number) =>
++    n < total_parts ? chunk_size : file.size - chunk_size * (total_parts - 1);
++
++  // 2. Progress: confirmed bytes + the live progress of in-flight parts.
++  let confirmed = 0;
++  for (const n of done) confirmed += partBytes(n);
++  const inflight = new Map<number, number>();
++  const report = () => {
++    if (!onProgress) return;
++    let live = 0;
++    for (const v of inflight.values()) live += v;
++    onProgress({ loaded: Math.min(file.size, confirmed + live), total: file.size });
++  };
++  report();
++
++  // 3. Parts, `concurrency` at a time, each retried with backoff.
++  const queue: number[] = [];
++  for (let n = 1; n <= total_parts; n++) if (!done.has(n)) queue.push(n);
++
++  const putPart = async (n: number) => {
++    const start = (n - 1) * chunk_size;
++    const blob = file.slice(start, start + partBytes(n));
++    for (let attempt = 1; ; attempt++) {
++      checkAborted();
++      try {
++        await http.put(`/uploads/${upload_id}/parts/${n}`, blob, {
++          headers: { 'Content-Type': 'application/octet-stream' },
++          timeout: 0,          // a 64 MB part on a slow link can legitimately take minutes
++          signal,
++          onUploadProgress: (ev) => { inflight.set(n, ev.loaded); report(); },
++        });
++        inflight.delete(n);
++        confirmed += partBytes(n);
++        done.add(n);
++        report();
++        return;
++      } catch (e) {
++        inflight.delete(n);
++        report();
++        if (signal?.aborted || (e as AxiosError)?.code === 'ERR_CANCELED') throw new UploadAborted();
++        if (!isRetryable(e) || attempt >= maxAttempts) throw new Error(errorMessage(e));
++        await sleep(Math.min(30_000, 1000 * 2 ** (attempt - 1)), signal);
++      }
++    }
++  };
++
++  const workers = Array.from({ length: Math.max(1, Math.min(concurrency, queue.length)) }, async () => {
++    while (queue.length > 0) {
++      const n = queue.shift()!;
++      await putPart(n);
++    }
++  });
++
++  try {
++    await Promise.all(workers);
++    checkAborted();
++    // 4. Assemble on the server; it verifies the final size.
++    try {
++      await http.post(`/uploads/${upload_id}/complete`, null, { timeout: 10 * 60_000, signal });
++    } catch (e) {
++      if (signal?.aborted || (e as AxiosError)?.code === 'ERR_CANCELED') throw new UploadAborted();
++      throw new Error(errorMessage(e));
++    }
++  } catch (e) {
++    if (e instanceof UploadAborted) {
++      forgetSession(file);
++      await abortUpload(upload_id);
++    }
++    throw e;
++  }
++
++  forgetSession(file);
++  onProgress?.({ loaded: file.size, total: file.size });
++  return upload_id;
++}
++
++export default { uploadFileChunked, getUploadState, abortUpload, UploadAborted };
+diff --git a/workers/app/executor/pipeline_executor.py b/workers/app/executor/pipeline_executor.py
+index 6b426d8..9bd1dfd 100644
+--- a/workers/app/executor/pipeline_executor.py
++++ b/workers/app/executor/pipeline_executor.py
+@@ -115,16 +115,18 @@ class PipelineExecutor:
+             # so input_file is a LOCAL path (e.g. /tmp/job_JOB-xxx/file.gz).
+             if input_file:
+                 input_file_path = Path(input_file)
++                # The downloaded files are temporary (pipeline_task removes the
++                # temp dir afterwards, ignore_errors=True), so MOVE them instead
++                # of copying: with multi-GB FASTQ pairs a copy doubles the disk
++                # footprint of every job for nothing.
+                 if input_file_path.is_file():
+-                    # Already a local file — just copy it
+                     local_input = input_dir / input_file_path.name
+-                    shutil.copy2(str(input_file_path), str(local_input))
+-                    self._log(logs, f"Copied local input: {input_file_path.name}")
++                    shutil.move(str(input_file_path), str(local_input))
++                    self._log(logs, f"Moved local input: {input_file_path.name}")
+                 elif input_file_path.is_dir():
+-                    # A directory of files — copy contents
+                     for f in input_file_path.iterdir():
+-                        shutil.copy2(str(f), str(input_dir / f.name))
+-                    self._log(logs, f"Copied input directory: {input_file_path}")
++                        shutil.move(str(f), str(input_dir / f.name))
++                    self._log(logs, f"Moved input directory contents: {input_file_path}")
+                 else:
+                     # Fallback: treat as MinIO object name and download
+                     try:
+diff --git a/workers/app/tasks/cleanup_task.py b/workers/app/tasks/cleanup_task.py
+index 81fa40a..394c4af 100644
+--- a/workers/app/tasks/cleanup_task.py
++++ b/workers/app/tasks/cleanup_task.py
+@@ -5,7 +5,8 @@ Scheduled daily by celery beat (see CeleryConfig.beat_schedule). For every
+ finished job (COMPLETED / FAILED / CANCELLED) that ended more than
+ CLEANUP_RETENTION_DAYS ago it removes
+ 
+-  * the uploaded input files        (<input bucket>/<job_id>/...)
++  * the uploaded input files        (<input bucket>/uploads/<upload_id>/..., listed in
++                                     job.input_data.files[]; legacy jobs: <input bucket>/<job_id>/...)
+   * the results JSON                (<output bucket>/<job_id>/...)
+   * the pipeline output archive etc (<data bucket>/outputs/<job_id>/...)
+   * execution logs                  (<logs bucket>/<job_id>/...)
+@@ -46,12 +47,34 @@ def job_object_prefixes(job_id: str) -> List[tuple]:
+     ]
+ 
+ 
+-def delete_job_objects(job_id: str) -> int:
++def job_input_object_prefixes(input_data: Optional[Dict[str, Any]]) -> List[str]:
++    """
++    Prefixes in the input bucket holding the job's uploaded files.
++
++    Files that came in through the chunked upload API live under
++    uploads/<upload_id>/<filename> (recorded in input_data.files[].path), not
++    under the job id, so they have to be deleted by path. Only that prefix is
++    accepted: a malformed path must never turn into a wide delete.
++    """
++    prefixes: List[str] = []
++    for f in (input_data or {}).get("files", []) or []:
++        path = (f or {}).get("path") or ""
++        parts = path.split("/")
++        if len(parts) == 3 and parts[0] == "uploads" and parts[1]:
++            prefix = f"{parts[0]}/{parts[1]}/"
++            if prefix not in prefixes:
++                prefixes.append(prefix)
++    return prefixes
++
++
++def delete_job_objects(job_id: str, input_data: Optional[Dict[str, Any]] = None) -> int:
+     """Remove every stored object of a job. Returns the number of objects deleted."""
+     storage = get_storage_client()
+     removed = 0
+     for bucket, prefix in job_object_prefixes(job_id):
+         removed += storage.delete_prefix(prefix, bucket=bucket)
++    for prefix in job_input_object_prefixes(input_data):
++        removed += storage.delete_prefix(prefix, bucket=settings.input_bucket)
+     return removed
+ 
+ 
+@@ -100,7 +123,7 @@ def cleanup_old_jobs(days: Optional[int] = None, vacuum: bool = True) -> Dict[st
+     for job in old_jobs:
+         job_id = job["job_id"]
+         try:
+-            summary["objects_deleted"] += delete_job_objects(job_id)
++            summary["objects_deleted"] += delete_job_objects(job_id, job.get("input_data"))
+             # the record goes last: if deleting objects failed we retry next day
+             db_client.delete_job(job_id)
+             summary["jobs_deleted"] += 1
+diff --git a/workers/app/utils/db_client.py b/workers/app/utils/db_client.py
+index dfa2e55..7308a23 100644
+--- a/workers/app/utils/db_client.py
++++ b/workers/app/utils/db_client.py
+@@ -263,6 +263,7 @@ class DBClient:
+                     "status": job.status,
+                     "completed_at": (job.completed_at or job.created_at),
+                     "output_file_path": job.output_file_path,
++                    "input_data": job.input_data or {},
+                 }
+                 for job in jobs
+             ]
+-- 
+2.43.0
+

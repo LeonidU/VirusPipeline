@@ -71,7 +71,7 @@ COPY create_toy_demo.sh /root/
 COPY prepare_real_reads.sh /root/
 RUN ln -s /usr/bin/python3 /usr/bin/python
 RUN git clone https://github.com/CSB5/lofreq && cd lofreq && ./bootstrap && ./configure && make && make install
-
+RUN git clone --depth 1 --branch v1.4.4 https://github.com/andersen-lab/ivar.git && cd ivar && ./autogen.sh && ./configure && make && make install
 
 # ── VirusPipeline integration ────────────────────────────────────────────────
 # Entrypoint script: receives FASTQ from /input/, runs Nextflow, writes to /output/

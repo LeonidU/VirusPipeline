@@ -3,7 +3,7 @@ import type { TranslationKey } from './en';
 
 export const ru: Record<TranslationKey, string> = {
   // ---- app shell ----
-  'app.title': 'Пайплайн вирусных геномов',
+  'app.title': 'Конвейер для метагеномного анализа',
   'app.signedInAs': 'Вы вошли как',
   'app.admin': 'Админ',
   'app.logout': 'Выйти',
@@ -18,7 +18,7 @@ export const ru: Record<TranslationKey, string> = {
   'nav.results': 'Результаты',
 
   // ---- auth ----
-  'auth.brand': 'VirusPipeline',
+  'auth.brand': 'М',
   'auth.signInSubtitle': 'Войдите в свой аккаунт',
   'auth.registerSubtitle': 'Создание аккаунта',
   'auth.tabLogin': 'Вход',
@@ -31,7 +31,7 @@ export const ru: Record<TranslationKey, string> = {
   'auth.password': 'Пароль',
   'auth.submitLogin': 'Войти',
   'auth.submitRegister': 'Зарегистрироваться',
-  'auth.approvalNotice': 'Новые аккаунтам требуется одобрения администратора перед первым входом.',
+  'auth.approvalNotice': 'Для входа на сайт требуется одобрение администратора. Немного подождите',
   'auth.errMissingCredentials': 'Введите имя пользователя и пароль.',
   'auth.errAllFieldsRequired': 'Все поля обязательны.',
   'auth.errPasswordLength': 'Пароль должен содержать не менее {min} символов.',
@@ -39,7 +39,7 @@ export const ru: Record<TranslationKey, string> = {
   'auth.errRegisterFailed': 'Не удалось зарегистрироваться',
 
   // ---- home ----
-  'home.title': 'Пайплайн для анализа вирусных геномов',
+  'home.title': 'Конвейер для метагеномного анализа',
   'home.subtitle': 'Биоинформатический пайплайн для быстрой идентификации и анализа вирусных геномов',
   'home.card.upload.title': 'Загрузка последовательностей',
   'home.card.upload.text': 'Отправьте FASTA- или FASTQ-файлы с вирусными геномами на анализ',

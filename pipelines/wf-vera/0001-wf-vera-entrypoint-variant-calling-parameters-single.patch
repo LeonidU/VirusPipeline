@@ -1,0 +1,477 @@
+From 554f7b7edb51d4232076e97fa371131876d3f95d Mon Sep 17 00:00:00 2001
+From: Leonid <leoniduroshlev@gmail.com>
+Date: Wed, 21 Oct 2026 15:22:56 +0400
+Subject: [PATCH] wf-vera entrypoint: variant calling parameters, single-end
+ input
+
+- pass run_variant_calling, variant_caller (lofreq|ivar), sequencing_platform
+  (illumina|iontorrent), variant_ref_source/variant_ref_fasta and optional
+  thresholds (variant_min_af, variant_min_depth, variant_consensus_af) from the
+  job parameters to Nextflow; invalid values fall back to defaults with a warning,
+  a reference FASTA is only accepted from under /db
+- disable variant calling up front if the MMseqs2 nucleotide DB has no .lookup /
+  header DB to extract reference genomes from
+- keep variants/<sample>/ summary, calls, LLM JSON, references and raw VCF/TSV in
+  the final results; variant BAMs only with keep_intermediates
+- single-end input (e.g. Ion Torrent): files without an R2 mate become a 3-column
+  samplesheet when no paired samples are present; duplicate sample names fail early
+- one param()/param_bool() helper instead of per-key python one-liners; the JSON
+  string "false" is no longer read as true
+- error.json is written with json.dumps; NF_DIR, WORK_DIR, DBS_DIR_PATH and the
+  result parser path can be overridden from the environment
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01PUJyoVa9bYA5WqLSMZ6Zhj
+---
+ pipelines/wf-vera/wf_vera_entrypoint.sh | 308 +++++++++++++++++++-----
+ 1 file changed, 243 insertions(+), 65 deletions(-)
+
+diff --git a/pipelines/wf-vera/wf_vera_entrypoint.sh b/pipelines/wf-vera/wf_vera_entrypoint.sh
+index 8ebbc01..ab60324 100644
+--- a/pipelines/wf-vera/wf_vera_entrypoint.sh
++++ b/pipelines/wf-vera/wf_vera_entrypoint.sh
+@@ -7,46 +7,63 @@ set -euo pipefail
+ #
+ # Contract:
+ #   The executor passes paths via environment variables:
+-#     INPUT_DIR       – directory with paired FASTQ(.gz) files
++#     INPUT_DIR       – directory with FASTQ(.gz) files (paired R1/R2, or single-end)
+ #     OUTPUT_DIR      – directory for results
+ #     DBS_DIR         – pre-built databases directory (optional)
+ #     PARAMETERS_FILE – JSON file with pipeline params (optional)
+ #
+ #   Other environment variables (set by Pandora):
+ #     JOB_ID          – unique job identifier
+-#     THREADS         – CPU threads to use (default: 4)
++#     THREADS         – CPU threads to use (PIPELINE_CPUS in docker-compose.wf-vera.yml)
++#     MAX_MEMORY_GB   – memory cap (PIPELINE_MEMORY_GB in docker-compose.wf-vera.yml)
+ #     SKIP_DB_BUILD   – if "true", expect databases already in DBS_DIR
+ #
+ #   Falls back to /input/, /output/, /dbs/ if env vars are not set.
+ #
++#   Parameters JSON keys (all optional):
++#     spades_mode, contig_len_filter, do_kraken2, keep_intermediates,
++#     host_index, host_fasta                       – as before
++#     run_variant_calling   true|false              – SNP/indel calling against references
++#     variant_caller        lofreq|ivar
++#     sequencing_platform   illumina|iontorrent
++#     variant_ref_source    mmseqs|fasta|fasta_all
++#     variant_ref_fasta     path under /db (needed for fasta / fasta_all)
++#     variant_min_af, variant_min_depth, variant_consensus_af
++#                                                   – thresholds; wf-vera defaults if absent
++#
+ #   Exit:
+ #     0  + $OUTPUT_DIR/results.json             → success
+ #     >0 + $OUTPUT_DIR/error.json (best effort) → failure
+ # =============================================================================
+ 
+ JOB_ID="${JOB_ID:-unknown}"
+-#THREADS="${THREADS:-16}"
+ THREADS="${THREADS:?THREADS not set (PIPELINE_CPUS in docker-compose.wf-vera.yml)}"
+ MAX_MEMORY_GB="${MAX_MEMORY_GB:?MAX_MEMORY_GB not set (PIPELINE_MEMORY_GB in docker-compose.wf-vera.yml)}"
+ SKIP_DB_BUILD="true"
+ #"${SKIP_DB_BUILD:-false}"
+-WORK_DIR="/root/work_${JOB_ID}"
+-NF_DIR="/root/wf-vera"
++WORK_DIR="${WORK_DIR:-/root/work_${JOB_ID}}"
++NF_DIR="${NF_DIR:-/root/wf-vera}"
++RESULT_PARSER="${RESULT_PARSER:-/root/parse_vera_results.py}"
+ 
+ # Paths can be passed via env vars (for --volumes-from mode)
+ # or default to the standard mount points (for -v bind-mount mode)
+ INPUT_DIR="${INPUT_DIR:-/input}"
+ RESULTS_DIR="${OUTPUT_DIR:-/output}"
+-DBS_DIR_PATH="/db"
++DBS_DIR_PATH="${DBS_DIR_PATH:-/db}"
+ #"${DBS_DIR:-/db/}"
+ 
+ log() { echo "[wf-vera][$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
+ 
+ write_error() {
+-    local msg="$1"
+-    cat > "${RESULTS_DIR}/error.json" <<EJSON
+-{"success": false, "job_id": "${JOB_ID}", "error": "${msg}"}
+-EJSON
++    # json.dumps: the message may contain quotes or backslashes
++    python3 -c 'import json, sys; print(json.dumps({"success": False, "job_id": sys.argv[1], "error": sys.argv[2]}))' \
++        "${JOB_ID}" "$1" > "${RESULTS_DIR}/error.json" 2>/dev/null || true
++}
++
++fail() {
++    log "ERROR: $*"
++    write_error "$*"
++    exit 1
+ }
+ 
+ trap 'write_error "entrypoint crashed (line $LINENO)"' ERR
+@@ -65,16 +82,76 @@ else
+     PARAMS_JSON="{}"
+     log "No parameters provided, using defaults"
+ fi
+-SPADES_MODE=$(echo "${PARAMS_JSON}" | python3 -c "import sys,json; p=json.load(sys.stdin); print(p.get('spades_mode','rnaviral'))" 2>/dev/null || echo "rnaviral")
+-CONTIG_LEN_FILTER=$(echo "${PARAMS_JSON}" | python3 -c "import sys,json; p=json.load(sys.stdin); print(p.get('contig_len_filter',200))" 2>/dev/null || echo "200")
+-DO_KRAKEN2=$(echo "${PARAMS_JSON}" | python3 -c "import sys,json; p=json.load(sys.stdin); print(str(p.get('do_kraken2',True)).lower())" 2>/dev/null || echo "true")
++export PARAMS_JSON
++
++# param KEY DEFAULT – value of KEY from PARAMS_JSON; DEFAULT if absent, null or "".
++# Booleans come out as true/false, everything else as its string form.
++param() {
++    python3 - "$1" "$2" <<'PY' 2>/dev/null || printf '%s\n' "$2"
++import json, os, sys
++key, default = sys.argv[1], sys.argv[2]
++try:
++    p = json.loads(os.environ.get("PARAMS_JSON") or "{}")
++except ValueError:
++    p = {}
++v = p.get(key) if isinstance(p, dict) else None
++if v is None or v == "":
++    print(default)
++elif isinstance(v, bool):
++    print("true" if v else "false")
++else:
++    print(v)
++PY
++}
++
++# param_bool KEY DEFAULT – true/false; accepts true/false, 1/0, yes/no, on/off
++# (a JSON string "false" must not turn into true)
++param_bool() {
++    local v
++    v=$(param "$1" "$2")
++    case "${v,,}" in
++        true|1|yes|on)   echo "true" ;;
++        false|0|no|off)  echo "false" ;;
++        *) log "WARNING: '$1'='${v}' is not a boolean, using $2" >&2; echo "$2" ;;
++    esac
++}
++
++# param_choice KEY DEFAULT ALLOWED... – lower-cased value, DEFAULT if not allowed
++param_choice() {
++    local key="$1" def="$2" v a
++    shift 2
++    v=$(param "${key}" "${def}")
++    v="${v,,}"
++    for a in "$@"; do
++        [[ "${v}" == "${a}" ]] && { echo "${v}"; return; }
++    done
++    log "WARNING: '${key}'='${v}' is not one of: $*; using ${def}" >&2
++    echo "${def}"
++}
++
++# param_num KEY MIN MAX – number in [MIN, MAX], or empty (= keep the wf-vera default)
++param_num() {
++    local key="$1" lo="$2" hi="$3" v
++    v=$(param "${key}" "")
++    [[ -z "${v}" ]] && return 0
++    if python3 -c 'import sys; x = float(sys.argv[1]); sys.exit(0 if float(sys.argv[2]) <= x <= float(sys.argv[3]) else 1)' \
++            "${v}" "${lo}" "${hi}" 2>/dev/null; then
++        echo "${v}"
++    else
++        log "WARNING: '${key}'='${v}' is not a number in [${lo}, ${hi}]; using the wf-vera default" >&2
++    fi
++}
++
++SPADES_MODE=$(param spades_mode rnaviral)
++CONTIG_LEN_FILTER=$(param contig_len_filter 200)
++DO_KRAKEN2=$(param_bool do_kraken2 true)
+ # keep_intermediates=true keeps the whole Nextflow output tree (BAMs, QC reports, MultiQC,
+ # pipeline_info ...) for debugging. By default only the final results listed in
+ # FINAL_RESULT_PATTERNS below leave the container, everything else is discarded with the work dir.
+-KEEP_INTERMEDIATES=$(echo "${PARAMS_JSON}" | python3 -c "import sys,json; p=json.load(sys.stdin); print(str(bool(p.get('keep_intermediates',False))).lower())" 2>/dev/null || echo "false")
++KEEP_INTERMEDIATES=$(param_bool keep_intermediates false)
+ 
+-HOST_INDEX=$(echo "${PARAMS_JSON}" | python3 -c "import sys,json; p=json.load(sys.stdin); print(p.get('host_index','') or '')" 2>/dev/null || echo "")
+-HOST_FASTA=$(echo "${PARAMS_JSON}" | python3 -c "import sys,json; p=json.load(sys.stdin); print(p.get('host_fasta','') or '')" 2>/dev/null || echo "")
++HOST_INDEX=$(param host_index "")
++HOST_FASTA=$(param host_fasta "")
+ 
+ # Host removal needs BOTH a prebuilt bowtie2 index directory and a host fasta,
+ # mirroring wf-vera's `if ( params.host_index && params.host_fasta )` gate.
+@@ -95,24 +172,121 @@ if [[ -n "${HOST_INDEX}" || -n "${HOST_FASTA}" ]]; then
+     fi
+ fi
+ 
++# ── Variant calling (SNP / indel) ─────────────────────────────────────────────
++# Reads are mapped to reference genomes chosen per sample (best nucleotide hits of
++# the viral contigs) and called with LoFreq or iVar; results go to variants/<sample>/.
++RUN_VARIANT_CALLING=$(param_bool run_variant_calling true)
++VARIANT_CALLER=$(param_choice variant_caller lofreq lofreq ivar)
++SEQUENCING_PLATFORM=$(param_choice sequencing_platform illumina illumina iontorrent)
++VARIANT_REF_SOURCE=$(param_choice variant_ref_source mmseqs mmseqs fasta fasta_all)
++VARIANT_REF_FASTA=$(param variant_ref_fasta "")
++VARIANT_MIN_AF=$(param_num variant_min_af 0.001 0.5)
++VARIANT_MIN_DEPTH=$(param_num variant_min_depth 1 100000)
++VARIANT_CONSENSUS_AF=$(param_num variant_consensus_af 0.5 1)
++
++# A reference FASTA is only accepted from the read-only database mount
++if [[ "${VARIANT_REF_SOURCE}" != "mmseqs" ]]; then
++    if [[ -z "${VARIANT_REF_FASTA}" ]]; then
++        log "WARNING: variant_ref_source=${VARIANT_REF_SOURCE} needs variant_ref_fasta; using mmseqs"
++        VARIANT_REF_SOURCE="mmseqs"
++    elif [[ "${VARIANT_REF_FASTA}" != "${DBS_DIR_PATH}"/* || "${VARIANT_REF_FASTA}" == *..* ]]; then
++        log "WARNING: variant_ref_fasta must live under ${DBS_DIR_PATH}; using mmseqs"
++        VARIANT_REF_SOURCE="mmseqs"; VARIANT_REF_FASTA=""
++    elif [[ ! -s "${VARIANT_REF_FASTA}" ]]; then
++        log "WARNING: variant_ref_fasta '${VARIANT_REF_FASTA}' not found or empty; using mmseqs"
++        VARIANT_REF_SOURCE="mmseqs"; VARIANT_REF_FASTA=""
++    fi
++else
++    VARIANT_REF_FASTA=""
++fi
++
++if [[ "${RUN_VARIANT_CALLING}" == "true" ]]; then
++    log "Variant calling: caller=${VARIANT_CALLER} platform=${SEQUENCING_PLATFORM}" \
++        "references=${VARIANT_REF_SOURCE}${VARIANT_REF_FASTA:+ (${VARIANT_REF_FASTA})}" \
++        "min_af=${VARIANT_MIN_AF:-default} min_depth=${VARIANT_MIN_DEPTH:-default}" \
++        "consensus_af=${VARIANT_CONSENSUS_AF:-default}"
++else
++    log "Variant calling disabled"
++fi
++
+ mkdir -p "${WORK_DIR}" "${RESULTS_DIR}"
+ 
+ # ─────────────────────────────────────────────────────────────────────────────
+ # 1. Discover input FASTQ files
+ # ─────────────────────────────────────────────────────────────────────────────
++# Paired files:  <sample>_R1[_001].fastq[.gz] + <sample>_R2[...], or <sample>_1 / _2
++# Everything else (e.g. Ion Torrent exports) is treated as single-end.
+ log "Scanning ${INPUT_DIR} for FASTQ files …"
+ shopt -s nullglob
+-FASTQ_R1=("${INPUT_DIR}"/*_R1*.fastq* "${INPUT_DIR}"/*_1.fastq* "${INPUT_DIR}"/*_R1*.fq*)
++ALL_FASTQ=("${INPUT_DIR}"/*.fastq "${INPUT_DIR}"/*.fastq.gz "${INPUT_DIR}"/*.fq "${INPUT_DIR}"/*.fq.gz)
+ shopt -u nullglob
+ 
+-if [[ ${#FASTQ_R1[@]} -eq 0 ]]; then
+-    log "ERROR: No R1 FASTQ files found in ${INPUT_DIR}"
++if [[ ${#ALL_FASTQ[@]} -eq 0 ]]; then
+     log "Directory contents: $(ls -la "${INPUT_DIR}" 2>&1 || echo 'cannot list')"
+-    write_error "No R1 FASTQ files found in ${INPUT_DIR}"
+-    exit 1
++    fail "No FASTQ files found in ${INPUT_DIR}"
++fi
++log "Found ${#ALL_FASTQ[@]} FASTQ file(s)"
++
++R1_RE='^(.+)(_R?)1((_[0-9]+)?\.f(ast)?q(\.gz)?)$'
++FQ_EXT_RE='^(.+)\.f(ast)?q(\.gz)?$'
++
++declare -A USED=()
++PE_ROWS=()
++SE_FILES=()
++
++for f in "${ALL_FASTQ[@]}"; do
++    b=$(basename "${f}")
++    if [[ "${b}" =~ ${R1_RE} ]]; then
++        mate="${INPUT_DIR}/${BASH_REMATCH[1]}${BASH_REMATCH[2]}2${BASH_REMATCH[3]}"
++        if [[ -f "${mate}" ]]; then
++            PE_ROWS+=("${BASH_REMATCH[1]},run1,${f},${mate}")
++            USED["${f}"]=1; USED["${mate}"]=1
++        fi
++    fi
++done
++for f in "${ALL_FASTQ[@]}"; do
++    [[ -n "${USED[${f}]:-}" ]] || SE_FILES+=("${f}")
++done
++
++SAMPLESHEET="${WORK_DIR}/samplesheet.csv"
++log "Generating samplesheet → ${SAMPLESHEET}"
++
++# wf-vera's INPUT_CHECK takes either a paired (4 columns) or a single-end (3 columns)
++# samplesheet, not a mix of both
++if [[ ${#PE_ROWS[@]} -gt 0 ]]; then
++    echo "sample,run,short_reads_1,short_reads_2" > "${SAMPLESHEET}"
++    for row in "${PE_ROWS[@]}"; do
++        echo "${row}" >> "${SAMPLESHEET}"
++        IFS=, read -r s _ r1 r2 <<< "${row}"
++        log "  sample=${s} (paired)  R1=$(basename "${r1}")  R2=$(basename "${r2}")"
++    done
++    for f in "${SE_FILES[@]}"; do
++        log "WARNING: $(basename "${f}") has no mate and paired samples are present; skipping it"
++    done
++    READ_LAYOUT="paired"
++else
++    echo "sample,run,short_reads_1" > "${SAMPLESHEET}"
++    for f in "${SE_FILES[@]}"; do
++        b=$(basename "${f}")
++        [[ "${b}" =~ ${FQ_EXT_RE} ]] && s="${BASH_REMATCH[1]}" || s="${b}"
++        s="${s%_R1_001}"; s="${s%_R1}"; s="${s%_1}"
++        s="${s//,/_}"
++        echo "${s},run1,${f}" >> "${SAMPLESHEET}"
++        log "  sample=${s} (single-end)  $(basename "${f}")"
++    done
++    READ_LAYOUT="single"
+ fi
+ 
+-log "Found ${#FASTQ_R1[@]} R1 file(s)"
++SAMPLE_COUNT=$(tail -n +2 "${SAMPLESHEET}" | wc -l)
++[[ "${SAMPLE_COUNT}" -gt 0 ]] || fail "No usable FASTQ samples found in ${INPUT_DIR}"
++
++DUP_SAMPLES=$(tail -n +2 "${SAMPLESHEET}" | cut -d, -f1 | sort | uniq -d | tr '\n' ' ')
++[[ -z "${DUP_SAMPLES}" ]] || fail "Duplicate sample names in input: ${DUP_SAMPLES}"
++
++log "Samplesheet contains ${SAMPLE_COUNT} ${READ_LAYOUT} sample(s)"
++if [[ "${SEQUENCING_PLATFORM}" == "iontorrent" && "${READ_LAYOUT}" == "paired" ]]; then
++    log "WARNING: sequencing_platform=iontorrent but the input looks paired-end"
++fi
+ 
+ # ─────────────────────────────────────────────────────────────────────────────
+ # 2. Database setup
+@@ -140,43 +314,18 @@ if [[ -d "${DBS_DIR_PATH}/mmseqs/uniref90_viral" ]]; then
+     MMSEQS_VIRAL_DB="${DBS_DIR_PATH}/mmseqs/uniref90_viral"
+ fi
+ 
+-# ─────────────────────────────────────────────────────────────────────────────
+-# 3. Build samplesheet from input files
+-# ─────────────────────────────────────────────────────────────────────────────
+-SAMPLESHEET="${WORK_DIR}/samplesheet.csv"
+-log "Generating samplesheet → ${SAMPLESHEET}"
+-echo "sample,run,short_reads_1,short_reads_2" > "${SAMPLESHEET}"
+-
+-for r1 in "${FASTQ_R1[@]}"; do
+-    # Derive R2 path: _R1 → _R2,  _1. → _2.
+-    r2="${r1/_R1/_R2}"
+-    r2="${r2/_1.fastq/_2.fastq}"
+-    r2="${r2/_1.fq/_2.fq}"
+-
+-    if [[ ! -f "${r2}" ]]; then
+-        log "WARNING: no R2 mate found for $(basename "${r1}"), skipping"
+-        continue
++# With references taken from the MMseqs2 nucleotide DB the sequences are extracted via
++# its .lookup and header DB; without them the variant step would fail late in the run.
++if [[ "${RUN_VARIANT_CALLING}" == "true" && "${VARIANT_REF_SOURCE}" == "mmseqs" ]]; then
++    if ! compgen -G "${MMSEQS_NUC_DB}/*.lookup" > /dev/null || ! compgen -G "${MMSEQS_NUC_DB}/*_h.dbtype" > /dev/null; then
++        log "WARNING: ${MMSEQS_NUC_DB} has no .lookup / header DB; reference genomes cannot be" \
++            "extracted from it, variant calling disabled"
++        RUN_VARIANT_CALLING="false"
+     fi
+-
+-    # Sample name from filename (strip path + _R1* suffix)
+-    sname=$(basename "${r1}")
+-    sname="${sname%%_R1*}"
+-    sname="${sname%%_1.*}"
+-
+-    echo "${sname},run1,${r1},${r2}" >> "${SAMPLESHEET}"
+-    log "  sample=${sname}  R1=$(basename "${r1}")  R2=$(basename "${r2}")"
+-done
+-
+-SAMPLE_COUNT=$(tail -n +2 "${SAMPLESHEET}" | wc -l)
+-if [[ "${SAMPLE_COUNT}" -eq 0 ]]; then
+-    log "ERROR: No valid paired-end samples found"
+-    write_error "No valid paired-end samples found in ${INPUT_DIR}"
+-    exit 1
+ fi
+-log "Samplesheet contains ${SAMPLE_COUNT} sample(s)"
+ 
+ # ─────────────────────────────────────────────────────────────────────────────
+-# 4. Write Nextflow params file
++# 3. Write Nextflow params file
+ # ─────────────────────────────────────────────────────────────────────────────
+ NF_OUTDIR="${WORK_DIR}/nf_results"
+ PARAMS_FILE="${WORK_DIR}/params.yml"
+@@ -206,24 +355,41 @@ save_mmseqs_results: true
+ save_mmseqs_protein_results: true
+ safe_sent_for_extension: true
+ 
+-# heavy intermediates (contig BAM, assembly graph, pre-screen hit table)
++# variant calling (thresholds not listed here keep the wf-vera defaults)
++run_variant_calling: ${RUN_VARIANT_CALLING}
++variant_caller: "${VARIANT_CALLER}"
++sequencing_platform: "${SEQUENCING_PLATFORM}"
++variant_ref_source: "${VARIANT_REF_SOURCE}"
++variant_ref_fasta: "${VARIANT_REF_FASTA}"
++
++# heavy intermediates (contig BAM, assembly graph, pre-screen hit table, variant BAMs)
+ save_contig_alignments: ${KEEP_INTERMEDIATES}
+ save_assembly_extras: ${KEEP_INTERMEDIATES}
+ save_mmseqs_prescreen_results: ${KEEP_INTERMEDIATES}
++save_variant_bams: ${KEEP_INTERMEDIATES}
+ YAML
+ 
++[[ -n "${VARIANT_MIN_AF}" ]]       && echo "variant_min_af: ${VARIANT_MIN_AF}"             >> "${PARAMS_FILE}"
++[[ -n "${VARIANT_MIN_DEPTH}" ]]    && echo "variant_min_depth: ${VARIANT_MIN_DEPTH%.*}"    >> "${PARAMS_FILE}"
++[[ -n "${VARIANT_CONSENSUS_AF}" ]] && echo "variant_consensus_af: ${VARIANT_CONSENSUS_AF}" >> "${PARAMS_FILE}"
++
++log "Nextflow params:"
++sed 's/^/    /' "${PARAMS_FILE}"
++
+ # ─────────────────────────────────────────────────────────────────────────────
+-# 5. Source Java / Nextflow environment & run pipeline
++# 4. Source Java / Nextflow environment & run pipeline
+ # ─────────────────────────────────────────────────────────────────────────────
+ log "Launching Nextflow pipeline …"
+ 
+ # sdkman sets up JAVA_HOME — its init script uses unbound vars,
+ # so temporarily disable the 'u' (nounset) flag
+-set +u
+-source /root/.sdkman/bin/sdkman-init.sh
+-set -u
++if [[ -f /root/.sdkman/bin/sdkman-init.sh ]]; then
++    set +u
++    source /root/.sdkman/bin/sdkman-init.sh
++    set -u
++fi
+ 
+-# All tools (kraken2, mmseqs2, fastp, spades, etc.) are already installed
++# All tools (kraken2, mmseqs2, fastp, spades, lofreq, ivar, etc.) are already installed
+ # in this Docker container, so we use the "local" profile from nextflow.config.
+ # That profile disables Singularity/Docker/Conda and sets resource limits
+ # appropriate for running directly inside the container.
+@@ -238,11 +404,11 @@ nextflow run main.nf \
+     --max_memory "${MAX_MEMORY_GB}.GB" \
+     --split-memory-limit \
+     2>&1 | tee "${WORK_DIR}/nextflow.log"
+-NF_EXIT=$?
++NF_EXIT=${PIPESTATUS[0]}
+ set -e
+ 
+ # ─────────────────────────────────────────────────────────────────────────────
+-# 6. Collect & parse results
++# 5. Collect & parse results
+ # ─────────────────────────────────────────────────────────────────────────────
+ log "Nextflow exited with code ${NF_EXIT}"
+ 
+@@ -263,6 +429,14 @@ FINAL_RESULT_PATTERNS=(
+     "./taxonomy/*_selected.tsv"
+     "./taxonomy/*_filtered_taxa.tsv"
+     "./taxonomy/mmseqs_nucleotide/*_tophit_aln"
++    # variants vs reference genomes: per-reference summary, all calls with filter status,
++    # the compact JSON for the LLM report, the chosen references and the raw caller output
++    "./variants/*_variant_summary.tsv"
++    "./variants/*_variants.tsv"
++    "./variants/*_variants.json"
++    "./variants/*_references.tsv"
++    "./variants/*.lofreq.vcf"
++    "./variants/*.ivar.tsv"
+ )
+ 
+ collect_final_results() {
+@@ -285,13 +459,17 @@ if [[ -d "${NF_OUTDIR}" ]]; then
+     fi
+     log "Results kept: $(find "${RESULTS_DIR}/nf_results" -type f 2>/dev/null | wc -l) file(s)," \
+         "$(du -sh "${RESULTS_DIR}/nf_results" 2>/dev/null | cut -f1) (Nextflow published $(du -sh "${NF_OUTDIR}" | cut -f1))"
++    if [[ "${RUN_VARIANT_CALLING}" == "true" ]]; then
++        log "Variant summaries: $(find "${NF_OUTDIR}/variants" -name '*_variant_summary.tsv' 2>/dev/null | wc -l)" \
++            "of ${SAMPLE_COUNT} sample(s) (samples without matching references are skipped)"
++    fi
+ fi
+ 
+ # Copy Nextflow log
+ cp "${WORK_DIR}/nextflow.log" "${RESULTS_DIR}/nextflow.log" 2>/dev/null || true
+ 
+ # Run the Python result parser to produce structured JSON
+-python3 /root/parse_vera_results.py \
++python3 "${RESULT_PARSER}" \
+     --nf-outdir "${NF_OUTDIR}" \
+     --job-id "${JOB_ID}" \
+     --nf-exit-code "${NF_EXIT}" \
+@@ -300,7 +478,7 @@ python3 /root/parse_vera_results.py \
+ log "Results written to ${RESULTS_DIR}/results.json"
+ 
+ # ─────────────────────────────────────────────────────────────────────────────
+-# 7. Cleanup working directory (keep results small)
++# 6. Cleanup working directory (keep results small)
+ # ─────────────────────────────────────────────────────────────────────────────
+ rm -rf "${WORK_DIR}/nf_work" 2>/dev/null || true
+ 
+-- 
+2.43.0
+
