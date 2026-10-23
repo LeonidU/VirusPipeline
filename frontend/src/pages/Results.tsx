@@ -1041,7 +1041,11 @@ const handleFolderSelect = useCallback(async (bucket: string, folder: string) =>
                   />
                 )}
 				{activeTab === 'coverage' && (
-                  <ContigCoveragePlot data={results.coverage ?? {}} />
+                  <ContigCoveragePlot
+                    data={results.coverage ?? {}}
+                    lcaEntries={results.lcaResults}
+                    lcaPath={lcaPath}
+                  />
                 )}
                 {activeTab === 'host' && (
                   <HostRemovalPanel data={results.hostRemoval ?? {}} />

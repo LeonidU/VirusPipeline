@@ -2,6 +2,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as d3 from 'd3';
 import { Activity } from 'lucide-react';
+import { LcaEntry, isViralEntry } from './LcaResultsTable';
 
 // ============================================================
 // Types
@@ -21,6 +22,10 @@ export interface ContigCoverage {
 interface ContigCoveragePlotProps {
   /** sample name -> per-contig coverage rows */
   data: Record<string, ContigCoverage[]>;
+  /** per-sequence LCA classification (same rows as the LCA Results tab) */
+  lcaEntries?: LcaEntry[];
+  /** object path of the LCA table: tells which sample the classification belongs to */
+  lcaPath?: string | null;
 }
 
 interface TooltipState {
@@ -28,6 +33,9 @@ interface TooltipState {
   x: number;
   y: number;
 }
+
+type ColorMode = 'breadth' | 'taxonomy';
+type TaxClass = 'viral' | 'unclassified' | 'other';
 
 // ============================================================
 // Breadth-of-coverage buckets (legend + point color)
@@ -41,6 +49,48 @@ const BUCKETS = [
 
 const colorFor = (coverage: number): string =>
   coverage >= 99 ? BUCKETS[0].color : coverage >= 90 ? BUCKETS[1].color : BUCKETS[2].color;
+
+// ============================================================
+// Taxonomic classes (legend + point color)
+// ============================================================
+
+const TAX_CLASSES: { key: TaxClass; label: string; color: string }[] = [
+  { key: 'viral', label: 'Viral', color: '#dc2626' },
+  { key: 'unclassified', label: 'Unclassified', color: '#2563eb' },
+  { key: 'other', label: 'Other classified', color: '#16a34a' },
+];
+
+const TAX_COLOR: Record<TaxClass, string> = {
+  viral: '#dc2626',
+  unclassified: '#2563eb',
+  other: '#16a34a',
+};
+
+// Drawing order: viral points on top so they are never hidden under the bulk.
+const TAX_DRAW_ORDER: Record<TaxClass, number> = { other: 0, unclassified: 1, viral: 2 };
+
+// "NODE_3_length_5771_cov_3.98" (coverage) and
+// "NODE_3_length_5771_cov_3.98_frame=1_begin=3211_end=3408" (protein LCA ORF) -> "NODE_3"
+const contigKey = (id: string): string => {
+  const m = id.match(/^(NODE_\d+)(?:_|$)/);
+  if (m) return m[1];
+  return id.split('_frame')[0];
+};
+
+// A contig is viral if any of its ORFs/rows is viral; otherwise "other" if any row is
+// classified; otherwise (all rows unclassified, or no LCA row at all) unclassified.
+function buildTaxClassMap(entries: LcaEntry[]): Map<string, TaxClass> {
+  const map = new Map<string, TaxClass>();
+  for (const e of entries) {
+    const key = contigKey(e.sequenceId);
+    const cls: TaxClass = isViralEntry(e) ? 'viral' : e.taxId && e.taxId !== 0 ? 'other' : 'unclassified';
+    const prev = map.get(key);
+    if (!prev || cls === 'viral' || (cls === 'other' && prev === 'unclassified')) {
+      map.set(key, cls);
+    }
+  }
+  return map;
+}
 
 // ============================================================
 // Helpers
@@ -57,10 +107,11 @@ function median(values: number[]): number {
 // Component
 // ============================================================
 
-export const ContigCoveragePlot: React.FC<ContigCoveragePlotProps> = ({ data }) => {
+export const ContigCoveragePlot: React.FC<ContigCoveragePlotProps> = ({ data, lcaEntries, lcaPath }) => {
   const samples = useMemo(() => Object.keys(data || {}).sort(), [data]);
   const [selectedSample, setSelectedSample] = useState<string>(samples[0] ?? '');
   const [logScale, setLogScale] = useState(true);
+  const [colorMode, setColorMode] = useState<ColorMode>('breadth');
   const [tooltip, setTooltip] = useState<TooltipState | null>(null);
   const [width, setWidth] = useState(720);
 
@@ -76,6 +127,25 @@ export const ContigCoveragePlot: React.FC<ContigCoveragePlotProps> = ({ data }) 
     () => (selectedSample ? data[selectedSample] ?? [] : []),
     [data, selectedSample],
   );
+
+  const taxClassMap = useMemo(() => buildTaxClassMap(lcaEntries ?? []), [lcaEntries]);
+
+  // The LCA table belongs to one sample; contig names (NODE_n) repeat across samples,
+  // so taxonomy coloring is offered only where the table matches the selected sample.
+  const taxonomyAvailable =
+    taxClassMap.size > 0 &&
+    (samples.length === 1 || (!!lcaPath && !!selectedSample && lcaPath.includes(selectedSample)));
+  const effectiveMode: ColorMode = taxonomyAvailable ? colorMode : 'breadth';
+
+  const taxClassOf = (c: ContigCoverage): TaxClass =>
+    taxClassMap.get(contigKey(c.contig)) ?? 'unclassified';
+
+  const taxCounts = useMemo(() => {
+    const counts: Record<TaxClass, number> = { viral: 0, unclassified: 0, other: 0 };
+    if (!taxonomyAvailable) return counts;
+    for (const c of contigs) counts[taxClassMap.get(contigKey(c.contig)) ?? 'unclassified'] += 1;
+    return counts;
+  }, [contigs, taxClassMap, taxonomyAvailable]);
 
   const stats = useMemo(() => {
     const depths = contigs.map((c) => c.meandepth);
@@ -117,6 +187,15 @@ export const ContigCoveragePlot: React.FC<ContigCoveragePlotProps> = ({ data }) 
     if (contigs.length === 0) return;
 
     const g = svg.append('g').attr('transform', `translate(${margin.left},${margin.top})`);
+
+    const clsOf = (c: ContigCoverage): TaxClass =>
+      taxClassMap.get(contigKey(c.contig)) ?? 'unclassified';
+    const fillFor = (c: ContigCoverage): string =>
+      effectiveMode === 'taxonomy' ? TAX_COLOR[clsOf(c)] : colorFor(c.coverage);
+    const points =
+      effectiveMode === 'taxonomy'
+        ? [...contigs].sort((a, b) => TAX_DRAW_ORDER[clsOf(a)] - TAX_DRAW_ORDER[clsOf(b)])
+        : contigs;
 
     // ── Scales ──────────────────────────────────────────────────────────
     const lengths = contigs.map((c) => Math.max(c.length, 1));
@@ -190,13 +269,13 @@ export const ContigCoveragePlot: React.FC<ContigCoveragePlotProps> = ({ data }) 
 
     // ── Points ──────────────────────────────────────────────────────────
     g.selectAll('circle.contig')
-      .data(contigs)
+      .data(points)
       .join('circle')
       .attr('class', 'contig')
       .attr('cx', (c) => xScale(Math.max(c.length, 1)))
       .attr('cy', (c) => yScale(depthVal(c)))
       .attr('r', 4)
-      .attr('fill', (c) => colorFor(c.coverage))
+      .attr('fill', (c) => fillFor(c))
       .attr('fill-opacity', 0.75)
       .attr('stroke', '#fff')
       .attr('stroke-width', 0.5)
@@ -212,7 +291,7 @@ export const ContigCoveragePlot: React.FC<ContigCoveragePlotProps> = ({ data }) 
         d3.select(this).attr('r', 4).attr('fill-opacity', 0.75);
         setTooltip(null);
       });
-  }, [contigs, width, logScale]);
+  }, [contigs, width, logScale, effectiveMode, taxClassMap]);
 
   if (samples.length === 0) {
     return (
@@ -244,15 +323,41 @@ export const ContigCoveragePlot: React.FC<ContigCoveragePlotProps> = ({ data }) 
           )}
           <span className="text-sm text-gray-600">{stats.n.toLocaleString()} contigs</span>
         </div>
-        <label className="flex items-center space-x-2 text-sm text-gray-600 cursor-pointer">
-          <input
-            type="checkbox"
-            checked={logScale}
-            onChange={(e) => setLogScale(e.target.checked)}
-            className="rounded border-gray-300 text-green-600 focus:ring-green-500"
-          />
-          <span>Log axes</span>
-        </label>
+        <div className="flex flex-wrap items-center gap-4">
+          <div className="flex items-center space-x-2 text-sm text-gray-600">
+            <span>Color by:</span>
+            <div className="inline-flex rounded-lg border border-gray-300 overflow-hidden">
+              {(['breadth', 'taxonomy'] as const).map((m) => {
+                const disabled = m === 'taxonomy' && !taxonomyAvailable;
+                return (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setColorMode(m)}
+                    disabled={disabled}
+                    title={disabled ? 'No LCA classification for this sample' : undefined}
+                    className={`px-3 py-1.5 transition-colors ${
+                      effectiveMode === m
+                        ? 'bg-green-600 text-white'
+                        : 'bg-white text-gray-600 hover:bg-gray-50'
+                    } disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-white`}
+                  >
+                    {m === 'breadth' ? 'Breadth' : 'Taxonomy'}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+          <label className="flex items-center space-x-2 text-sm text-gray-600 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={logScale}
+              onChange={(e) => setLogScale(e.target.checked)}
+              className="rounded border-gray-300 text-green-600 focus:ring-green-500"
+            />
+            <span>Log axes</span>
+          </label>
+        </div>
       </div>
 
       {/* Summary cards */}
@@ -272,20 +377,30 @@ export const ContigCoveragePlot: React.FC<ContigCoveragePlotProps> = ({ data }) 
 
       {/* Legend */}
       <div className="flex flex-wrap gap-4 px-1">
-        {BUCKETS.map((b) => (
-          <div key={b.key} className="flex items-center space-x-1.5">
-            <span className="w-3 h-3 rounded-full" style={{ backgroundColor: b.color }} />
-            <span className="text-xs text-gray-600">{b.label}</span>
-          </div>
-        ))}
+        {effectiveMode === 'taxonomy'
+          ? TAX_CLASSES.map((t) => (
+              <div key={t.key} className="flex items-center space-x-1.5">
+                <span className="w-3 h-3 rounded-full" style={{ backgroundColor: t.color }} />
+                <span className="text-xs text-gray-600">
+                  {t.label} ({taxCounts[t.key].toLocaleString()})
+                </span>
+              </div>
+            ))
+          : BUCKETS.map((b) => (
+              <div key={b.key} className="flex items-center space-x-1.5">
+                <span className="w-3 h-3 rounded-full" style={{ backgroundColor: b.color }} />
+                <span className="text-xs text-gray-600">{b.label}</span>
+              </div>
+            ))}
       </div>
 
-      {/* Scatter: contig length vs mean read depth, colored by breadth */}
+      {/* Scatter: contig length vs mean read depth */}
       <div ref={containerRef} className="bg-white border border-gray-200 rounded-lg p-4 relative">
         <svg ref={svgRef} role="img" aria-label="Contig coverage scatter plot" />
         <p className="text-xs text-gray-400 mt-2">
-          Each point is one assembled contig. Color indicates breadth of coverage (fraction of the
-          contig covered by ≥1 read); position shows length vs. mean read depth.
+          {effectiveMode === 'taxonomy'
+            ? 'Each point is one assembled contig. Color indicates LCA classification: viral if any of its sequences is assigned to Viruses, unclassified if none is classified or the contig has no LCA row; position shows length vs. mean read depth.'
+            : 'Each point is one assembled contig. Color indicates breadth of coverage (fraction of the contig covered by ≥1 read); position shows length vs. mean read depth.'}
         </p>
       </div>
 
@@ -307,6 +422,17 @@ export const ContigCoveragePlot: React.FC<ContigCoveragePlotProps> = ({ data }) 
             <span className="text-right font-medium text-gray-800">{tooltip.c.numreads.toLocaleString()}</span>
             <span>Mean MAPQ</span>
             <span className="text-right font-medium text-gray-800">{tooltip.c.meanmapq.toFixed(1)}</span>
+            {taxonomyAvailable && (
+              <>
+                <span>Class</span>
+                <span
+                  className="text-right font-medium"
+                  style={{ color: TAX_COLOR[taxClassOf(tooltip.c)] }}
+                >
+                  {TAX_CLASSES.find((t) => t.key === taxClassOf(tooltip.c))?.label}
+                </span>
+              </>
+            )}
           </div>
         </div>
       )}

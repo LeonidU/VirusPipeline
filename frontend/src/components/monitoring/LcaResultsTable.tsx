@@ -104,7 +104,7 @@ const VIRUSES_TAXID = 10239;
 // full_lineage items look like "-_Viruses" / "g_Enterovirus"; the 4-rank lineage
 // has bare names ("Viruses;Picornavirales;..."), but its first field is "unknown"
 // since the 2025 NCBI taxonomy update, so full_lineage is checked first.
-const isViralEntry = (e: LcaEntry): boolean => {
+export const isViralEntry = (e: LcaEntry): boolean => {
   if (e.taxId === VIRUSES_TAXID) return true;
   for (const lin of [e.fullLineage, e.lineage]) {
     if (!lin) continue;
@@ -594,5 +594,6 @@ export const LcaResultsTable: React.FC<LcaResultsTableProps> = ({ entries, sourc
     </div>
   );
 };
+
 
 export default LcaResultsTable;
