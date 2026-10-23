@@ -6,12 +6,13 @@ import { LcaResultsTable } from '../components/monitoring/LcaResultsTable';
 import { TaxonomySunburst } from '../components/monitoring/TaxonomySunburst';
 import { ContigCoveragePlot, ContigCoverage } from '../components/monitoring/ContigCoveragePlot';
 import { HostRemovalPanel, HostRemovalStats } from '../components/monitoring/HostRemovalPanel';
+import { HintTooltip } from '../components/common/HintTooltip';
 import api from '../services/api';
 import {
   Loader2, Download, TreeDeciduous, Table,
   PieChart, FileText, Filter, AlertCircle, Info,
   FolderOpen, Database, RefreshCw, Check, ChevronRight,
-  Trash2, Activity, Shield,
+  Trash2, Activity, Shield, Archive, 
 } from 'lucide-react';
 
 // ============================================================
@@ -87,6 +88,7 @@ interface FolderInfo {
   job_status?: string;        // NEW
   pipeline_type?: string;     // NEW
 }
+
 // ============================================================
 // Kraken Report Parser
 // ============================================================
@@ -374,7 +376,6 @@ interface MinioFolderSelectorProps {
 }
 
 const BUCKET_NAME = 'pipeline-data';
-
 const MinioFolderSelector: React.FC<MinioFolderSelectorProps> = ({ onFolderSelect, loading }) => {
   const [folders, setFolders] = useState<FolderInfo[]>([]);
   const [selectedFolder, setSelectedFolder] = useState<string>('');
@@ -382,6 +383,7 @@ const MinioFolderSelector: React.FC<MinioFolderSelectorProps> = ({ onFolderSelec
   const [error, setError] = useState<string | null>(null);
   const [cleanupRunning, setCleanupRunning] = useState(false);
   const [cleanupResult, setCleanupResult] = useState<string | null>(null);
+
   // Fetch folders on mount
   useEffect(() => {
     fetchFolders();
@@ -636,34 +638,40 @@ const SummaryStats: React.FC<SummaryStatsProps> = ({ summary }) => {
     { 
       label: 'Total Contigs', 
       value: summary.totalReads.toLocaleString(),
-      color: 'bg-blue-500'
+      color: 'bg-blue-500',
+      hint: 'Number of sequences in the taxonomic report: classified (root clade) plus unclassified.'
     },
     { 
       label: 'Classified', 
       value: `${summary.classifiedPercentage.toFixed(1)}%`,
       subValue: `${summary.classifiedReads.toLocaleString()} contigs`,
-      color: 'bg-green-500'
+      color: 'bg-green-500',
+      hint: 'Share of sequences assigned to any taxon (the root clade of the report).'
     },
     { 
       label: 'Unclassified', 
       value: `${(100 - summary.classifiedPercentage).toFixed(1)}%`,
       subValue: `${summary.unclassifiedReads.toLocaleString()} contigs`,
-      color: 'bg-gray-500'
+      color: 'bg-gray-500',
+      hint: 'Share of sequences with no taxonomic assignment.'
     },
     { 
       label: 'Unique Taxa', 
       value: summary.uniqueTaxa.toLocaleString(),
-      color: 'bg-purple-500'
+      color: 'bg-purple-500',
+      hint: 'Number of taxa with at least one sequence assigned directly to them (taxon count > 0).'
     },
     { 
       label: 'Dominant Domain', 
       value: summary.dominantDomain,
-      color: 'bg-indigo-500'
+      color: 'bg-indigo-500',
+      hint: 'Domain-rank taxon with the largest share of sequences. Viruses may not appear here: in the current NCBI taxonomy they are an acellular root, not a domain.'
     },
     { 
       label: 'Viruses Detected', 
       value: summary.virusesDetected.toLocaleString(),
-      color: 'bg-red-500'
+      color: 'bg-red-500',
+      hint: 'Number of sequences assigned to Viruses or any of its descendants (clade count of the Viruses node).'
     },
   ];
 
@@ -672,7 +680,9 @@ const SummaryStats: React.FC<SummaryStatsProps> = ({ summary }) => {
       {stats.map((stat, idx) => (
         <div key={idx} className="bg-white rounded-lg shadow p-4 border-l-4" style={{ borderLeftColor: stat.color.replace('bg-', '#') }}>
           <div className={`text-xs font-medium text-gray-500 uppercase tracking-wide`}>
-            {stat.label}
+            <HintTooltip text={stat.hint} align={idx === stats.length - 1 ? 'right' : 'left'}>
+              {stat.label}
+            </HintTooltip>
           </div>
           <div className="mt-1 text-xl font-bold text-gray-900">{stat.value}</div>
           {stat.subValue && (
@@ -767,7 +777,7 @@ const Results: React.FC = () => {
   // LCA file the table came from: tells the backend which sample's assembly to use
   const [lcaPath, setLcaPath] = useState<string | null>(null);
   const [sampleNames, setSampleNames] = useState<string[]>([]);
-
+  const [downloading, setDownloading] = useState(false);
   // Handle folder selection from MinIO
 const handleFolderSelect = useCallback(async (bucket: string, folder: string) => {
   setLoading(true);
@@ -875,6 +885,32 @@ const handleFolderSelect = useCallback(async (bucket: string, folder: string) =>
     URL.revokeObjectURL(url);
   }, [results, currentFolder]);
 
+  const handleDownloadArchive = useCallback(async () => {
+    if (!currentFolder || downloading) return;
+    setDownloading(true);
+    setError(null);
+    try {
+      const res = await fetch(
+        `${API_BASE_URL}/api/v1/storage/vera-archive/${currentFolder.bucket}/${currentFolder.folder}`
+      );
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(typeof err.detail === 'string' ? err.detail : `HTTP ${res.status}`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `wf_vera_results_${currentFolder.folder}.tar.gz`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (e: any) {
+      setError(e?.message || 'Download failed');
+    } finally {
+      setDownloading(false);
+    }
+  }, [currentFolder, downloading]);
+
   const handleExportCSV = useCallback(() => {
     if (!results) return;
     
@@ -923,6 +959,18 @@ const handleFolderSelect = useCallback(async (bucket: string, folder: string) =>
             </div>
             {results && (
               <div className="flex space-x-2">
+                <button
+                  onClick={handleDownloadArchive}
+                  disabled={downloading || !currentFolder}
+                  className="flex items-center px-4 py-2 border border-gray-300 rounded-lg text-gray-700 hover:bg-gray-50 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  {downloading ? (
+                    <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                  ) : (
+                    <Archive className="w-4 h-4 mr-2" />
+                  )}
+                  {downloading ? 'Downloading...' : 'Download Results'}
+                </button>
                 <button
                   onClick={handleExportCSV}
                   className="flex items-center px-4 py-2 border border-gray-300 rounded-lg text-gray-700 hover:bg-gray-50 transition-colors"
@@ -1066,5 +1114,6 @@ const handleFolderSelect = useCallback(async (bucket: string, folder: string) =>
     </div>
   );
 };
+
 
 export default Results;

@@ -10,6 +10,7 @@ import logging
 from typing import Any, Dict, List, Optional, Set
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import StreamingResponse
 from minio import Minio
 from minio.error import S3Error
 from pydantic import BaseModel
@@ -26,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/storage", tags=["storage"])
 
+VERA_ARCHIVE_NAME = "wf_vera_results.tar.gz"
 
 # ============================================================
 # Response Models
@@ -416,6 +418,52 @@ async def get_vera_results(
         logger.error(f"Error fetching results: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
 
+
+@router.get("/vera-archive/{bucket}/{folder}")
+async def download_vera_archive(
+    bucket: str,
+    folder: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Stream the full wf-vera results archive of a JOB folder."""
+    # Ownership: non-admins only get their own jobs (404, not 403, to not leak job ids)
+    if not current_user.is_admin:
+        job = db.query(Job).filter(Job.job_id == folder).first()
+        if job is None or job.submitted_by != current_user.username:
+            raise HTTPException(status_code=404, detail=f"No results archive for job '{folder}'.")
+
+    client = get_minio_client()
+    if not client.bucket_exists(bucket):
+        raise HTTPException(status_code=404, detail=f"Bucket '{bucket}' not found")
+
+    # The worker uploads to outputs/<job>/; the bare <job>/ layout is kept as a fallback
+    key, size = None, None
+    for candidate in (f"outputs/{folder}/{VERA_ARCHIVE_NAME}", f"{folder}/{VERA_ARCHIVE_NAME}"):
+        try:
+            st = client.stat_object(bucket, candidate)
+            key, size = candidate, st.size
+            break
+        except S3Error:
+            continue
+
+    if key is None:
+        raise HTTPException(status_code=404, detail=f"No results archive for job '{folder}'.")
+
+    response = client.get_object(bucket, key)
+
+    def iter_archive():
+        try:
+            for chunk in response.stream(1024 * 1024):
+                yield chunk
+        finally:
+            response.close()
+            response.release_conn()
+
+    headers = {"Content-Disposition": f'attachment; filename="wf_vera_results_{folder}.tar.gz"'}
+    if size is not None:
+        headers["Content-Length"] = str(size)
+    return StreamingResponse(iter_archive(), media_type="application/gzip", headers=headers)
 
 @router.get("/file/{bucket}/{path:path}")
 async def get_file_content(bucket: str, path: str):

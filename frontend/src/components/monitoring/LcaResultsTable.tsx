@@ -4,7 +4,7 @@ import {
   Search, ChevronLeft, ChevronRight, ArrowUpDown, ChevronUp, ChevronDown,
   FileText, ExternalLink, Copy, Check, Filter
 } from 'lucide-react';
-
+import { HintTooltip } from '../common/HintTooltip';
 // ============================================================
 // Types
 // ============================================================
@@ -58,6 +58,18 @@ const RANK_COLORS: Record<string, string> = {
   'parvorder': 'bg-fuchsia-100 text-fuchsia-800',
   'superfamily': 'bg-rose-100 text-rose-800',
   'subfamily': 'bg-pink-100 text-pink-800',
+};
+
+const LCA_HEADER_HINTS = {
+  sequenceId:
+    'Contig (or ORF fragment) identifier from the SPAdes assembly. Length and Cov are the contig length and k-mer coverage reported by SPAdes; Pos is the ORF position within the contig for protein-level hits.',
+  classification:
+    'Lowest common ancestor (LCA) of all database hits for this sequence, assigned by MMseqs2 taxonomy. "unclassified" means no hit passed the search thresholds.',
+  rank:
+    'Taxonomic rank of the assigned LCA (species, genus, family…). A high rank such as order or "no rank" means the hits disagree or the sequence is divergent from known references.',
+  lineage:
+    'Path from the top-level taxon down to the LCA at the ranks superkingdom › order › family › genus. Ranks that are missing in the NCBI taxonomy are hidden.',
+  taxId: 'NCBI Taxonomy identifier of the assigned taxon; 0 means unclassified.',
 };
 
 const getRankBadgeClass = (rank: string): string => {
@@ -410,7 +422,7 @@ export const LcaResultsTable: React.FC<LcaResultsTableProps> = ({ entries, sourc
                 onClick={() => handleSort('sequenceId')}
               >
                 <div className="flex items-center space-x-1">
-                  <span>Sequence ID</span>
+                  <span><HintTooltip text={LCA_HEADER_HINTS.sequenceId}>Sequence ID</HintTooltip></span>
                   <SortIndicator field="sequenceId" />
                 </div>
               </th>
@@ -419,7 +431,7 @@ export const LcaResultsTable: React.FC<LcaResultsTableProps> = ({ entries, sourc
                 onClick={() => handleSort('taxonName')}
               >
                 <div className="flex items-center space-x-1">
-                  <span>Classification</span>
+                  <span><HintTooltip text={LCA_HEADER_HINTS.classification}>Classification</HintTooltip></span>
                   <SortIndicator field="taxonName" />
                 </div>
               </th>
@@ -428,19 +440,19 @@ export const LcaResultsTable: React.FC<LcaResultsTableProps> = ({ entries, sourc
                 onClick={() => handleSort('rank')}
               >
                 <div className="flex items-center space-x-1">
-                  <span>Rank</span>
+                  <span><HintTooltip text={LCA_HEADER_HINTS.rank}>Rank</HintTooltip></span>
                   <SortIndicator field="rank" />
                 </div>
               </th>
               <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                Lineage
+                <HintTooltip text={LCA_HEADER_HINTS.lineage}>Lineage</HintTooltip>
               </th>
               <th 
                 className="px-4 py-3 text-center text-xs font-medium text-gray-500 uppercase tracking-wider cursor-pointer hover:bg-gray-100"
                 onClick={() => handleSort('taxId')}
               >
                 <div className="flex items-center justify-center space-x-1">
-                  <span>Tax ID</span>
+                  <span><HintTooltip text={LCA_HEADER_HINTS.taxId} align="right">Tax ID</HintTooltip></span>
                   <SortIndicator field="taxId" />
                 </div>
               </th>
