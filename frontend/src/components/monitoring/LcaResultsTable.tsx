@@ -23,6 +23,7 @@ export interface LcaEntry {
   rank: string;
   taxonName: string;
   lineage: string;
+  fullLineage?: string;
 }
 
 interface LcaResultsTableProps {
@@ -92,6 +93,28 @@ const parseSequenceId = (seqId: string): ParsedSequenceId | null => {
   }
   
   return null;
+};
+
+// ============================================================
+// Viral check
+// ============================================================
+
+const VIRUSES_TAXID = 10239;
+
+// full_lineage items look like "-_Viruses" / "g_Enterovirus"; the 4-rank lineage
+// has bare names ("Viruses;Picornavirales;..."), but its first field is "unknown"
+// since the 2025 NCBI taxonomy update, so full_lineage is checked first.
+const isViralEntry = (e: LcaEntry): boolean => {
+  if (e.taxId === VIRUSES_TAXID) return true;
+  for (const lin of [e.fullLineage, e.lineage]) {
+    if (!lin) continue;
+    for (const item of lin.split(';')) {
+      const i = item.indexOf('_');
+      const name = (i >= 0 ? item.slice(i + 1) : item).trim();
+      if (name === 'Viruses') return true;
+    }
+  }
+  return false;
 };
 
 // ============================================================
@@ -189,7 +212,7 @@ const StatsSummary: React.FC<StatsSummaryProps> = ({ entries }) => {
   return (
     <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6 p-4 bg-gray-50 rounded-lg">
       <div>
-        <div className="text-sm text-gray-500">Total Sequences</div>
+        <div className="text-sm text-gray-500">Total Assembled Contigs</div>
         <div className="text-2xl font-bold text-gray-900">{stats.total.toLocaleString()}</div>
       </div>
       <div>
@@ -220,6 +243,7 @@ export const LcaResultsTable: React.FC<LcaResultsTableProps> = ({ entries, sourc
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState(25);
   const [showOnlyClassified, setShowOnlyClassified] = useState(false);
+  const [showOnlyViral, setShowOnlyViral] = useState(false);
 
   // Filter entries
   const filteredEntries = useMemo(() => {
@@ -228,7 +252,9 @@ export const LcaResultsTable: React.FC<LcaResultsTableProps> = ({ entries, sourc
     if (showOnlyClassified) {
       result = result.filter(e => e.taxId !== 0);
     }
-    
+    if (showOnlyViral) {
+      result = result.filter(isViralEntry);
+    }    
     if (searchTerm) {
       const term = searchTerm.toLowerCase();
       result = result.filter(entry => 
@@ -241,7 +267,7 @@ export const LcaResultsTable: React.FC<LcaResultsTableProps> = ({ entries, sourc
     }
     
     return result;
-  }, [entries, searchTerm, showOnlyClassified]);
+    }, [entries, searchTerm, showOnlyClassified, showOnlyViral]);
 
   // Sort entries
   const sortedEntries = useMemo(() => {
@@ -339,6 +365,18 @@ export const LcaResultsTable: React.FC<LcaResultsTableProps> = ({ entries, sourc
               className="rounded border-gray-300 text-green-600 focus:ring-green-500"
             />
             <span className="text-gray-700">Show only classified</span>
+          </label>
+          <label className="flex items-center space-x-2 text-sm">
+          <input
+            type="checkbox"
+            checked={showOnlyViral}
+            onChange={(e) => {
+              setShowOnlyViral(e.target.checked);
+              setCurrentPage(1);
+            }}
+            className="rounded border-gray-300 text-green-600 focus:ring-green-500"
+          />
+          <span className="text-gray-700">Show only viral contigs</span>
           </label>
         </div>
         

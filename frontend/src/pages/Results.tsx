@@ -36,6 +36,15 @@ export interface LcaEntry {
   lineage: string;
 }
 
+export interface LcaEntry {
+  sequenceId: string;
+  taxId: number;
+  rank: string;
+  taxonName: string;
+  lineage: string;
+  fullLineage?: string;
+}
+
 export interface TaxonomyNode {
   id: string;
   name: string;
@@ -122,14 +131,15 @@ function parseLcaResults(lcaText: string): LcaEntry[] {
     const parts = line.split('\t');
     if (parts.length < 4) continue;
 
-    const [sequenceId, taxId, rank, taxonName, lineage = ''] = parts;
+    const [sequenceId, taxId, rank, taxonName, lineage = '', fullLineage = ''] = parts;
 
     entries.push({
       sequenceId: sequenceId.trim(),
       taxId: parseInt(taxId),
       rank: rank.trim(),
       taxonName: taxonName.trim(),
-      lineage: lineage.trim()
+      lineage: lineage.trim(),
+      fullLineage: fullLineage.trim(),
     });
   }
 
@@ -294,7 +304,7 @@ function parseWfVeraResults(data: any): {
         taxId: parseInt(taxid),
         rank: '',
         taxonName: `TaxID ${taxid}`,
-        lineage: `${count} reads`,
+        lineage: `${count} contigs`,
       });
     }
   }
@@ -624,20 +634,20 @@ interface SummaryStatsProps {
 const SummaryStats: React.FC<SummaryStatsProps> = ({ summary }) => {
   const stats = [
     { 
-      label: 'Total Reads', 
+      label: 'Total Contigs', 
       value: summary.totalReads.toLocaleString(),
       color: 'bg-blue-500'
     },
     { 
       label: 'Classified', 
       value: `${summary.classifiedPercentage.toFixed(1)}%`,
-      subValue: `${summary.classifiedReads.toLocaleString()} reads`,
+      subValue: `${summary.classifiedReads.toLocaleString()} contigs`,
       color: 'bg-green-500'
     },
     { 
       label: 'Unclassified', 
       value: `${(100 - summary.classifiedPercentage).toFixed(1)}%`,
-      subValue: `${summary.unclassifiedReads.toLocaleString()} reads`,
+      subValue: `${summary.unclassifiedReads.toLocaleString()} contigs`,
       color: 'bg-gray-500'
     },
     { 
@@ -980,7 +990,7 @@ const handleFolderSelect = useCallback(async (bucket: string, folder: string) =>
                     onClick={handleClearResults}
                     className="text-red-500 hover:text-red-700 underline whitespace-nowrap"
                   >
-                    Select Different Folder
+                    Select Different Results File
                   </button>
                 </div>
               )}

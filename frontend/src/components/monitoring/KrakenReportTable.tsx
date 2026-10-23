@@ -254,7 +254,7 @@ export const KrakenReportTable: React.FC<KrakenReportTableProps> = ({ entries })
                 onClick={() => handleSort('cladeCounts')}
               >
                 <div className="flex items-center justify-end space-x-1">
-                  <span>Clade Reads</span>
+                  <span>Clade Contigs</span>
                   <SortIndicator field="cladeCounts" />
                 </div>
               </th>
@@ -263,7 +263,7 @@ export const KrakenReportTable: React.FC<KrakenReportTableProps> = ({ entries })
                 onClick={() => handleSort('taxonCounts')}
               >
                 <div className="flex items-center justify-end space-x-1">
-                  <span>Direct Reads</span>
+                  <span>Direct Contigs</span>
                   <SortIndicator field="taxonCounts" />
                 </div>
               </th>
