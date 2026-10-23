@@ -14,7 +14,6 @@ import {
   Trash2, Activity, Shield,
 } from 'lucide-react';
 
-
 // ============================================================
 // Types for Vera Pipeline Output
 // ============================================================
@@ -749,6 +748,8 @@ const Results: React.FC = () => {
   const [selectedRank, setSelectedRank] = useState('all');
   const [minPercentage, setMinPercentage] = useState(0);
   const [currentFolder, setCurrentFolder] = useState<{ bucket: string; folder: string } | null>(null);
+  // LCA file the table came from: tells the backend which sample's assembly to use
+  const [lcaPath, setLcaPath] = useState<string | null>(null);
 
   // Handle folder selection from MinIO
 const handleFolderSelect = useCallback(async (bucket: string, folder: string) => {
@@ -766,7 +767,8 @@ const handleFolderSelect = useCallback(async (bucket: string, folder: string) =>
     }
     
     const data = await response.json();
-    
+    setLcaPath(data.lca_path ?? null);
+
     let krakenReport: KrakenReportEntry[] = [];
     let lcaResults: LcaEntry[] = [];
     
@@ -877,6 +879,7 @@ const handleFolderSelect = useCallback(async (bucket: string, folder: string) =>
     setResults(null);
     setCurrentFolder(null);
     setError(null);
+    setLcaPath(null);
   }, []);
 
   // Tab configuration
@@ -1002,7 +1005,10 @@ const handleFolderSelect = useCallback(async (bucket: string, folder: string) =>
                   <KrakenReportTable entries={filteredReport} />
                 )}
                 {activeTab === 'lca' && (
-                  <LcaResultsTable entries={results.lcaResults} />
+                  <LcaResultsTable
+                    entries={results.lcaResults}
+                    source={currentFolder ? { bucket: currentFolder.bucket, folder: currentFolder.folder, hint: lcaPath ?? undefined } : undefined}
+                  />
                 )}
 				{activeTab === 'coverage' && (
                   <ContigCoveragePlot data={results.coverage ?? {}} />

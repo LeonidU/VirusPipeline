@@ -8,6 +8,14 @@ import {
 // ============================================================
 // Types
 // ============================================================
+import { ContigFastaButton, ContigSource, hasContig } from './ContigFastaButton';
+
+interface LcaResultsTableProps {
+  entries: LcaEntry[];
+  source?: ContigSource;
+}
+
+
 
 export interface LcaEntry {
   sequenceId: string;
@@ -205,7 +213,7 @@ const StatsSummary: React.FC<StatsSummaryProps> = ({ entries }) => {
 // Main LcaResultsTable Component
 // ============================================================
 
-export const LcaResultsTable: React.FC<LcaResultsTableProps> = ({ entries }) => {
+export const LcaResultsTable: React.FC<LcaResultsTableProps> = ({ entries, source }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [sortField, setSortField] = useState<SortField>('sequenceId');
   const [sortDirection, setSortDirection] = useState<SortDirection>('asc');
@@ -421,6 +429,9 @@ export const LcaResultsTable: React.FC<LcaResultsTableProps> = ({ entries }) => 
                         )}
                       </div>
                       <CopyButton text={entry.sequenceId} />
+                      {source && hasContig(entry.sequenceId) && (
+                      <ContigFastaButton source={source} entry={entry} />
+                      )}
                     </div>
                   </td>
                   <td className="px-4 py-3">

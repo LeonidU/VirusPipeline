@@ -665,6 +665,7 @@ class PipelineExecutor:
             key_patterns = [
                 "**/*_report",
                 "**/*_lca.tsv",
+                "**/*.contigs.fa.gz",
                 "**/results.json",
                 "**/nextflow.log",
             ]
