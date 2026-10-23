@@ -18,7 +18,7 @@ export const ru: Record<TranslationKey, string> = {
   'nav.results': 'Результаты',
 
   // ---- auth ----
-  'auth.brand': 'М',
+  'auth.brand': 'Конвейер для метагеномного анализа',
   'auth.signInSubtitle': 'Войдите в свой аккаунт',
   'auth.registerSubtitle': 'Создание аккаунта',
   'auth.tabLogin': 'Вход',

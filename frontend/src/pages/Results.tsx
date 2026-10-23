@@ -159,6 +159,12 @@ function parseCoverageFromResults(data: any): Record<string, ContigCoverage[]> |
   return Object.keys(out).length ? out : undefined;
 }
 
+function extractSampleNames(data: any): string[] {
+  const names = data?.summary?.sample_names;
+  if (!Array.isArray(names)) return [];
+  return names.filter((n): n is string => typeof n === 'string' && n.trim().length > 0);
+}
+
 function parseHostRemovalFromResults(data: any): Record<string, HostRemovalStats> | undefined {
   const hr = data?.host_removal;
   if (!hr || typeof hr !== 'object') return undefined;
@@ -750,6 +756,7 @@ const Results: React.FC = () => {
   const [currentFolder, setCurrentFolder] = useState<{ bucket: string; folder: string } | null>(null);
   // LCA file the table came from: tells the backend which sample's assembly to use
   const [lcaPath, setLcaPath] = useState<string | null>(null);
+  const [sampleNames, setSampleNames] = useState<string[]>([]);
 
   // Handle folder selection from MinIO
 const handleFolderSelect = useCallback(async (bucket: string, folder: string) => {
@@ -806,10 +813,12 @@ const handleFolderSelect = useCallback(async (bucket: string, folder: string) =>
     });
     
     setCurrentFolder({ bucket, folder });
-    
+    setSampleNames(extractSampleNames(data.results_json));
+
   } catch (err: any) {
     setError(err.message || 'Failed to load results');
     setResults(null);
+    setSampleNames([]);
   } finally {
     setLoading(false);
   }
@@ -948,17 +957,28 @@ const handleFolderSelect = useCallback(async (bucket: string, folder: string) =>
 
               {/* Current Folder Info */}
               {currentFolder && (
-                <div className="mb-4 flex items-center justify-between text-sm">
-                  <div className="flex items-center space-x-2 text-gray-600">
-                    <FolderOpen className="w-4 h-4 text-green-500" />
-                    <span>
-                      Loaded from: <span className="font-medium">{currentFolder.bucket}/{currentFolder.folder}</span>
-                    </span>
-                    <Check className="w-4 h-4 text-green-500" />
+                <div className="mb-4 flex items-start justify-between text-sm">
+                  <div className="space-y-1 text-gray-600">
+                    <div className="flex items-center space-x-2">
+                      <FolderOpen className="w-4 h-4 text-green-500" />
+                      <span>
+                        Loaded from: <span className="font-medium">{currentFolder.bucket}/{currentFolder.folder}</span>
+                      </span>
+                      <Check className="w-4 h-4 text-green-500" />
+                    </div>
+                    {sampleNames.length > 0 && (
+                      <div className="flex items-start space-x-2">
+                        <FileText className="w-4 h-4 text-green-500 mt-0.5 flex-shrink-0" />
+                        <span>
+                          {sampleNames.length === 1 ? 'Sample:' : 'Samples:'}{' '}
+                          <span className="font-medium break-all">{sampleNames.join(', ')}</span>
+                        </span>
+                      </div>
+                    )}
                   </div>
                   <button
                     onClick={handleClearResults}
-                    className="text-red-500 hover:text-red-700 underline"
+                    className="text-red-500 hover:text-red-700 underline whitespace-nowrap"
                   >
                     Select Different Folder
                   </button>
