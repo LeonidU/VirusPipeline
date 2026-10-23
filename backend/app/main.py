@@ -11,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.core.config import settings
 from app.db.session import engine, SessionLocal
 from app.db.base import Base
+from app.db.migrations import ensure_columns
 from app.api.v1.router import api_router
 from app.api.websocket.handlers import router as websocket_router
 from app.core.auth import ensure_default_admin
@@ -31,6 +32,8 @@ async def lifespan(app: FastAPI):
     # Create database tables (creates the new `users` table; existing tables
     # are left untouched).
     Base.metadata.create_all(bind=engine)
+    # create_all() does not add new columns to existing tables — do that here.
+    ensure_columns(engine)
     logger.info("Database initialized")
 
     # Bootstrap the first admin if no users exist yet.

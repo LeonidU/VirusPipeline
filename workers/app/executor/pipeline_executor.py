@@ -12,10 +12,15 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from app.config.settings import settings
+from app.executor.nf_progress import NextflowProgressTracker
 from app.utils.logger import get_logger
 from app.utils.storage_client import get_storage_client
 
 logger = get_logger(__name__)
+
+# progress_callback(percent, message, detail) — `detail` is a JSON-serialisable
+# dict (see NextflowProgressTracker.snapshot().to_detail()) or None.
+ProgressCallback = Callable[[int, str, Optional[Dict[str, Any]]], None]
 
 
 @dataclass
@@ -46,10 +51,16 @@ class PipelineExecutor:
     # Pipeline types that need the wf-vera execution path
     WF_VERA_TYPES = {"wf-vera", "virus_annotation"}
 
-    def __init__(self, progress_callback: Optional[Callable[[int, str], None]] = None):
+    # Seconds between progress writes while Nextflow is running
+    NF_PROGRESS_FLUSH_INTERVAL = 2.0
+
+    def __init__(self, progress_callback: Optional[ProgressCallback] = None):
         self.progress_callback = progress_callback
         self.data_dir = Path(settings.pipeline_data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        # Last progress value reported to the callback, so that stages after
+        # Nextflow ("collecting results") can re-use it instead of resetting.
+        self._last_percent = 0
 
     # ─────────────────────────────────────────────────────────────────────
     # Public entry point
@@ -108,7 +119,9 @@ class PipelineExecutor:
             dbs_dir.mkdir(exist_ok=True)
 
             self._log(logs, f"wf-vera job {job_id}: work_dir={work_dir}")
-            self._update_progress(5, "Preparing wf-vera execution environment")
+            # The progress bar shows "pipeline steps completed / total", so the
+            # preparation stages report a message only and leave it at 0 %.
+            self._update_progress(0, "Preparing wf-vera execution environment")
 
             # Copy input file into the container's input directory.
             # The file has already been downloaded from MinIO by pipeline_task,
@@ -162,7 +175,7 @@ class PipelineExecutor:
                         os.remove(fname)
                         self._log(logs, "Extracted zip archive")
 
-            self._update_progress(10, "Starting wf-vera Docker container")
+            self._update_progress(0, "Starting wf-vera Docker container")
 
             # Determine whether to use pre-built databases
             params = input_data.get("parameters", {})
@@ -247,12 +260,14 @@ class PipelineExecutor:
             ]
 
             self._log(logs, f"Docker command: {' '.join(docker_cmd)}")
-            self._update_progress(15, "wf-vera container starting")
+            self._update_progress(0, "Launching Nextflow pipeline")
 
-            # Execute with real-time log streaming
+            # Execute with real-time log streaming; Nextflow's console output
+            # (stdout+stderr merged by the entrypoint) drives the progress bar.
             result = self._run_with_logging(docker_cmd, logs, wf_vera=True)
 
             execution_time = time.time() - start_time
+            self._update_progress(self._last_percent, "Nextflow finished, collecting results")
 
             # Log stdout/stderr for debugging if container failed
             if result["returncode"] != 0:
@@ -487,9 +502,42 @@ class PipelineExecutor:
         stdout_lines: List[str] = []
         stderr_lines: List[str] = []
 
+        # One tracker per run; both pipes feed it (the wf-vera entrypoint
+        # merges Nextflow's stderr into stdout, so the process table arrives
+        # on stdout — the old code only looked at stderr and never saw it).
+        #
+        # Reporting is debounced: Nextflow prints its process table line by
+        # line, so after the very first line the tracker would say "1 of 1 =
+        # 100 %".  A short delay lets the whole table land before the first
+        # DB write, and keeps writes to ~1/s instead of one per log line.
+        tracker = NextflowProgressTracker() if wf_vera else None
+        tracker_lock = threading.Lock()
+        tracker_dirty = threading.Event()
+        stop_flusher = threading.Event()
+
+        def feed_tracker(line: str):
+            if tracker is None:
+                return
+            with tracker_lock:
+                if tracker.feed(line):
+                    tracker_dirty.set()
+
+        def flush_tracker():
+            if tracker is None or not tracker_dirty.is_set():
+                return
+            with tracker_lock:
+                tracker_dirty.clear()
+                self._report_nf_progress(tracker)
+
+        def flusher():
+            while not stop_flusher.wait(self.NF_PROGRESS_FLUSH_INTERVAL):
+                flush_tracker()
+
         def read_stdout():
             for line in process.stdout:
                 stdout_lines.append(line)
+                if wf_vera:
+                    feed_tracker(line)
 
         def read_stderr():
             for line in process.stderr:
@@ -499,7 +547,7 @@ class PipelineExecutor:
                     self._log(logs, f"[CONTAINER] {line}")
 
                     if wf_vera:
-                        self._parse_nf_progress(line)
+                        feed_tracker(line)
                     else:
                         if "Processing..." in line and "%" in line:
                             try:
@@ -513,6 +561,10 @@ class PipelineExecutor:
         stderr_thread = threading.Thread(target=read_stderr, daemon=True)
         stdout_thread.start()
         stderr_thread.start()
+        flusher_thread = None
+        if tracker is not None:
+            flusher_thread = threading.Thread(target=flusher, daemon=True)
+            flusher_thread.start()
 
         # Wait for process to finish
         try:
@@ -523,6 +575,10 @@ class PipelineExecutor:
 
         stdout_thread.join(timeout=5)
         stderr_thread.join(timeout=5)
+        if flusher_thread is not None:
+            stop_flusher.set()
+            flusher_thread.join(timeout=5)
+            flush_tracker()  # report the final state (e.g. 100 %)
 
         return {
             "returncode": process.returncode,
@@ -617,26 +673,24 @@ class PipelineExecutor:
             logger.warning(f"Network detection failed: {e}")
             return configured_name
 
-    def _parse_nf_progress(self, line: str):
-        """Parse Nextflow log lines to update progress."""
-        # Nextflow prints process completion like:
-        #   [wf-vera] executor > local (5)
-        #   [xx/yyyyyy] process > VERA:FASTP (sample) [100%]
-        if "[wf-vera]" in line and "Building toy databases" in line:
-            self._update_progress(20, "Building reference databases")
-        elif "process >" in line and "%" in line:
-            try:
-                pct_match = line.split("[")[-1].split("%")[0]
-                pct = int(pct_match.strip())
-                # Scale 0-100% of Nextflow to 25-90% of total
-                scaled = 25 + int(pct * 0.65)
-                # Extract process name
-                proc = line.split("process >")[1].split("[")[0].strip()
-                self._update_progress(scaled, f"Running: {proc}")
-            except (ValueError, IndexError):
-                pass
-        elif "Completed" in line or "Succeeded" in line:
-            self._update_progress(92, "Collecting results")
+    def _report_nf_progress(self, tracker: NextflowProgressTracker):
+        """Push the tracker state to the callback, but only when something
+        the user can see has changed (Nextflow re-prints the whole process
+        table on every task event, which would otherwise mean a DB write
+        per line)."""
+        snap = tracker.snapshot()
+        fingerprint = (
+            snap.percent,
+            snap.completed,
+            snap.total,
+            tuple(snap.running),
+            tuple(snap.failed),
+            tuple((p["name"], p["done"], p["total"]) for p in snap.processes),
+        )
+        if fingerprint == getattr(self, "_last_nf_fingerprint", None):
+            return
+        self._last_nf_fingerprint = fingerprint
+        self._update_progress(snap.percent, snap.message, snap.to_detail())
 
     # ─────────────────────────────────────────────────────────────────────
     # Helper: archive output directory
@@ -690,9 +744,20 @@ class PipelineExecutor:
         logs.append(entry)
         logger.debug(message)
 
-    def _update_progress(self, progress: int, message: str):
+    def _update_progress(
+        self,
+        progress: int,
+        message: str,
+        detail: Optional[Dict[str, Any]] = None,
+    ):
+        progress = max(0, min(100, int(progress)))
+        self._last_percent = progress
         if self.progress_callback:
-            self.progress_callback(progress, message)
+            try:
+                self.progress_callback(progress, message, detail)
+            except TypeError:
+                # Legacy two-argument callbacks
+                self.progress_callback(progress, message)  # type: ignore[call-arg]
 
     @classmethod
     def cancel_job(cls, job_id: str) -> bool:
