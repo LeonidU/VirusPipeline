@@ -57,7 +57,7 @@ class Settings:
         default_factory=lambda: os.getenv("DOCKER_NETWORK", "pipeline-network")
     )
     docker_timeout: int = field(
-        default_factory=lambda: int(os.getenv("DOCKER_TIMEOUT", "7200"))
+        default_factory=lambda: int(os.getenv("DOCKER_TIMEOUT", "14400"))
     )
     
     # Pipeline execution

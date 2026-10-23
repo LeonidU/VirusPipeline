@@ -56,6 +56,7 @@ class JobStatusResponse(BaseModel):
     status: str
     progress: int = 0
     message: Optional[str] = None
+    progress_detail: Optional[Dict[str, Any]] = None
     error: Optional[str] = None
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
@@ -70,8 +71,9 @@ class JobResponse(BaseModel):
     status: str
     progress: Optional[int] = 0
     status_message: Optional[str] = None
+    progress_detail: Optional[Dict[str, Any]] = None
     error_message: Optional[str] = None
-    
+
     # Input/Output
     input_path: Optional[str] = None
     output_path: Optional[str] = None

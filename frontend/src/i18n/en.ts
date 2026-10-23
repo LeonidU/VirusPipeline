@@ -150,6 +150,33 @@ export const en = {
   'reset.errInvalidLink': 'This link is invalid, has already been used, or has expired.',
   'reset.errMismatch': 'Passwords do not match.',
   'reset.errFailed': 'Could not change the password. Please try again later.',
+
+  // ---- task monitoring ----
+  'monitor.title': 'Task Monitoring',
+  'monitor.enterId': 'Enter Task ID',
+  'monitor.idPlaceholder': 'e.g., JOB-ABC123XYZ',
+  'monitor.check': 'Check status',
+  'monitor.err.invalidId': 'Invalid task ID format',
+  'monitor.err.fetchFailed': 'Failed to fetch task status',
+  'monitor.statusLabel': 'Status',
+  'monitor.status.queued': 'Queued',
+  'monitor.status.running': 'Running',
+  'monitor.status.completed': 'Completed',
+  'monitor.status.failed': 'Failed',
+  'monitor.status.cancelled': 'Cancelled',
+  'monitor.status.unknown': 'Unknown',
+  'monitor.complete': 'Complete',
+  'monitor.progressDetails': 'Progress Details',
+  'monitor.overallProgress': 'Overall Progress',
+  'monitor.stepsProgress': 'Pipeline steps completed: {done} of {total}',
+  'monitor.stage': 'Current step',
+  'monitor.stepsDone': 'Steps done',
+  'monitor.timeElapsed': 'Time elapsed',
+  'monitor.duration': 'Duration',
+  'monitor.steps.title': 'Pipeline steps',
+  'monitor.steps.count': '{done} of {total} completed',
+  'monitor.steps.waiting': 'Waiting for the pipeline to start…',
+  'monitor.steps.legend': 'Numbers show finished / submitted tasks of a step (one task per sample).',
 } as const;
 
 export type TranslationKey = keyof typeof en;

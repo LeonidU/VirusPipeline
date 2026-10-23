@@ -3,12 +3,44 @@
  * API response types for the pipeline system.
  */
 
+/** One Nextflow process of the run, as reported by the worker. */
+export type PipelineProcessStatus = 'pending' | 'running' | 'completed' | 'failed';
+
+export interface PipelineProcess {
+  /** Name without the workflow prefix, e.g. "FASTP" or "VARIANT_CALLING:LOFREQ_CALL" */
+  name: string;
+  full_name?: string;
+  /** tasks finished / tasks submitted (a process may run once per sample) */
+  done: number;
+  total: number;
+  failed?: number;
+  status: PipelineProcessStatus;
+  /** last tag Nextflow printed, usually the sample name */
+  tag?: string | null;
+}
+
+/**
+ * Per-process breakdown behind the progress percentage
+ * (progress = completed / total). `source` is "nextflow" once the pipeline
+ * is running; before that the worker reports its own stage ("download" …).
+ */
+export interface ProgressDetail {
+  source?: 'nextflow' | 'worker';
+  stage?: string;
+  completed?: number;
+  total?: number;
+  running?: string[];
+  failed?: string[];
+  processes?: PipelineProcess[];
+}
+
 export interface TaskStatusResponse {
   taskId?: string;
   job_id?: string;
   status: string;
   progress: number;
   message?: string;
+  progress_detail?: ProgressDetail | null;
   error?: string;
   result?: any;
   stage?: string;

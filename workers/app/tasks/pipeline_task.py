@@ -86,7 +86,9 @@ def execute_pipeline(
         db_client.update_job_status(
             job_id,
             JobStatus.RUNNING,
-            message="Pipeline started",
+            message="Downloading input files",
+            progress=0,
+            progress_detail={"source": "worker", "stage": "download"},
             celery_task_id=self.request.id,
         )
         notify_job(job_id, "started")
@@ -174,22 +176,23 @@ def execute_pipeline(
         logger.info(f"Input path for executor: {local_input_path} "
                      f"({len(downloaded_paths)} file(s))")
 
-        # Update progress
         db_client.update_job_status(
             job_id,
             JobStatus.RUNNING,
-            message="Running pipeline",
-            progress=10,
+            message="Preparing pipeline run",
         )
 
         # ── Progress callback ───────────────────────────────────────────
-        def progress_callback(progress: int, message: str):
+        # progress = completed Nextflow processes / total (see nf_progress.py);
+        # detail is the per-process breakdown shown on the Monitoring page.
+        def progress_callback(progress: int, message: str, detail: Optional[Dict[str, Any]] = None):
             try:
                 db_client.update_job_status(
                     job_id,
                     JobStatus.RUNNING,
                     message=message,
                     progress=progress,
+                    progress_detail=detail,
                 )
             except Exception as e:
                 logger.warning(f"Failed to update progress: {e}")
@@ -214,8 +217,10 @@ def execute_pipeline(
         )
 
         # ── Handle results ──────────────────────────────────────────────
+        # No `progress=` here: keep whatever the pipeline reached (100 % when
+        # every Nextflow process finished) instead of jumping back to 90.
         db_client.update_job_status(
-            job_id, JobStatus.RUNNING, message="Processing results", progress=90,
+            job_id, JobStatus.RUNNING, message="Processing results",
         )
 
         if exec_result.success:

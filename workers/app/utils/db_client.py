@@ -59,7 +59,15 @@ class Job(Base):
     # Status and priority
     status = Column(String(50), default=JobStatus.PENDING.value)
     priority = Column(String(50), default='NORMAL')  # CRITICAL, HIGH, NORMAL, LOW
-    
+
+    # Progress tracking — same columns as backend/app/models/job.py.
+    # progress: 0-100 (= completed Nextflow processes / total for wf-vera)
+    # status_message: human-readable "what is happening now"
+    # progress_detail: per-process breakdown (NextflowProgressTracker snapshot)
+    progress = Column(Integer, default=0)
+    status_message = Column(Text, nullable=True)
+    progress_detail = Column(JSON, nullable=True)
+
     # Celery/Worker info
     celery_task_id = Column(String(255), nullable=True)
     worker_name = Column(String(255), nullable=True)
@@ -130,6 +138,9 @@ class DBClient:
                     "parameters": job.parameters,
                     "output_data": job.output_data,
                     "error_message": job.error_message,
+                    "progress": job.progress or 0,
+                    "status_message": job.status_message,
+                    "progress_detail": job.progress_detail,
                     "execution_time_seconds": job.execution_time_seconds,
                     "created_at": job.created_at.isoformat() if job.created_at else None,
                     "started_at": job.started_at.isoformat() if job.started_at else None,
@@ -144,21 +155,33 @@ class DBClient:
         job_id: str,
         status: JobStatus,
         message: Optional[str] = None,
-        progress: Optional[int] = None,  # Note: progress not in schema, will be ignored
+        progress: Optional[int] = None,
         error: Optional[str] = None,
         output_data: Optional[Dict] = None,
         output_file: Optional[str] = None,
         celery_task_id: Optional[str] = None,
+        progress_detail: Optional[Dict] = None,
     ) -> bool:
-        """Update job status and metadata."""
+        """Update job status and metadata.
+
+        `progress`, `message` and `progress_detail` are only written when given,
+        so a status-only update keeps the last reported progress.
+        """
         with get_db() as db:
             job = db.query(Job).filter(Job.job_id == job_id).first()
             if not job:
                 logger.error(f"Job {job_id} not found")
                 return False
-            
+
             job.status = status.value
-            
+
+            if progress is not None:
+                job.progress = max(0, min(100, int(progress)))
+            if message is not None:
+                job.status_message = message
+            if progress_detail is not None:
+                job.progress_detail = progress_detail
+
             if error is not None:
                 job.error_message = error
             if output_data is not None:
@@ -182,7 +205,11 @@ class DBClient:
                     )
             
             db.commit()
-            logger.info(f"Job {job_id} status updated to {status.value}")
+            logger.info(
+                f"Job {job_id} status={status.value}"
+                + (f" progress={job.progress}%" if progress is not None else "")
+                + (f" msg={message!r}" if message else "")
+            )
             return True
     
     @staticmethod

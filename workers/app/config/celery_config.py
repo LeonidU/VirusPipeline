@@ -28,8 +28,8 @@ class CeleryConfig:
     task_track_started = True
     
     # Time limits
-    task_time_limit = 7200  # 2 hour
-    task_soft_time_limit = 7200
+    task_time_limit = 7200*2  # 2 hour
+    task_soft_time_limit = 7200*2
     
     # Result backend settings
     result_expires = 86400  # 24 hours
