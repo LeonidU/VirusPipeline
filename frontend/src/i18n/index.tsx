@@ -9,12 +9,16 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { en, TranslationKey } from './en';
 import { ru } from './ru';
+import { zh } from './zh';
 
-export type Lang = 'en' | 'ru';
+export type Lang = 'en' | 'ru' | 'zh';
 
-export const LANGS: Lang[] = ['en', 'ru'];
+export const LANGS: Lang[] = ['en', 'ru', 'zh'];
 
-const DICTS: Record<Lang, Record<TranslationKey, string>> = { en, ru };
+// BCP-47 tags for <html lang>; 'zh' is rendered as Simplified Chinese.
+const HTML_LANG: Record<Lang, string> = { en: 'en', ru: 'ru', zh: 'zh-CN' };
+
+const DICTS: Record<Lang, Record<TranslationKey, string>> = { en, ru, zh };
 
 const STORAGE_KEY = 'lang';
 
@@ -31,12 +35,15 @@ const I18nContext = createContext<I18nContextValue | null>(null);
 function detectInitialLang(): Lang {
   try {
     const stored = localStorage.getItem(STORAGE_KEY);
-    if (stored === 'en' || stored === 'ru') return stored;
+    if (stored && (LANGS as string[]).includes(stored)) return stored as Lang;
   } catch {
     /* localStorage unavailable (SSR / privacy mode) */
   }
   const nav = (typeof navigator !== 'undefined' && navigator.language) || 'en';
-  return nav.toLowerCase().startsWith('ru') ? 'ru' : 'en';
+  const navLc = nav.toLowerCase();
+  if (navLc.startsWith('ru')) return 'ru';
+  if (navLc.startsWith('zh')) return 'zh';
+  return 'en';
 }
 
 function interpolate(template: string, params?: Params): string {
@@ -60,7 +67,7 @@ export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   // Keep <html lang> in sync for screen readers / hyphenation.
   useEffect(() => {
-    document.documentElement.lang = lang;
+    document.documentElement.lang = HTML_LANG[lang];
   }, [lang]);
 
   const t = useCallback(

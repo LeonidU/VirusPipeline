@@ -2,13 +2,13 @@
 import React from 'react';
 import { Lang, LANGS, useI18n } from '../../i18n';
 
-const LABELS: Record<Lang, string> = { en: 'EN', ru: 'RU' };
+const LABELS: Record<Lang, string> = { en: 'EN', ru: 'RU', zh: 'CH' };
 
 interface LanguageSwitcherProps {
   className?: string;
 }
 
-// Segmented EN | RU toggle. Sized to sit in the account bar (text-sm).
+// Segmented EN | RU | CH toggle. Sized to sit in the account bar (text-sm).
 export const LanguageSwitcher: React.FC<LanguageSwitcherProps> = ({ className = '' }) => {
   const { lang, setLang, t } = useI18n();
 
