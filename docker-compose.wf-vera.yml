@@ -36,7 +36,6 @@ services:
       DOCKER_NETWORK: "pipeline_network"
       PIPELINE_CPUS: "18"
       PIPELINE_MEMORY_GB: "85"
-      DOCKER_NETWORK: "pipeline_network"
     volumes:
       # The worker already mounts docker.sock; ensure the shared data
       # directory is accessible to both worker and wf-vera containers.
