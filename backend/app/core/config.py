@@ -155,7 +155,43 @@ class Settings(BaseSettings):
     # Logging
     LOG_LEVEL: str = "INFO"
     LOG_FORMAT: str = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
-    
+
+    # ---- Per-job HTML report with LLM interpretation ------------------------
+    # All three live in the project-root .env and are read once at startup.
+    #   REPORTS_ON      1 = the report module is enabled (the "Make Report" button
+    #                   works, /api/v1/reports/... answers); 0 = disabled.
+    #   LLM_ENTRYPOINT  base URL of an OpenAI-compatible chat API, e.g.
+    #                   https://api.openai.com/v1, https://openrouter.ai/api/v1,
+    #                   http://host.docker.internal:11434/v1 (Ollama), http://vllm:8000/v1
+    #   LLM_KEY         bearer token for that API (may be empty for a local Ollama)
+    # Optional:
+    #   LLM_MODEL       model name; when empty the first model listed by
+    #                   GET {LLM_ENTRYPOINT}/models is used (fine for a single-model Ollama).
+    #   LLM_TIMEOUT     seconds to wait for the completion (local models are slow).
+    REPORTS_ON: bool = False
+    LLM_ENTRYPOINT: str = ""
+    LLM_KEY: str = ""
+    LLM_MODEL: str = ""
+    LLM_TIMEOUT: int = 180
+
+    @field_validator("REPORTS_ON", mode="before")
+    @classmethod
+    def parse_reports_on(cls, v):
+        # Accept 1/0, true/false, yes/no, on/off (case-insensitive).
+        if isinstance(v, bool):
+            return v
+        s = str(v).strip().lower()
+        if s in ("1", "true", "yes", "on"):
+            return True
+        if s in ("0", "false", "no", "off", ""):
+            return False
+        raise ValueError("REPORTS_ON must be 1 or 0")
+
+    @field_validator("LLM_ENTRYPOINT", mode="before")
+    @classmethod
+    def strip_entrypoint(cls, v):
+        return str(v or "").strip().rstrip("/")
+
     class Config:
         env_file = ".env"
         case_sensitive = True

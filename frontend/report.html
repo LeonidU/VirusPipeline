@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="generator" content="Pandora viral metagenomics platform" />
+    <title>Pandora report</title>
+  </head>
+  <body>
+    <noscript>This report is interactive and needs JavaScript to render.</noscript>
+    <!--
+      Report payload. The platform replaces the placeholder below with the JSON of
+      one ReportData object (see src/report/types.ts) when the user clicks
+      "Make Report"; the bundle reads it at start-up. Everything else in this file
+      is static and shared by all reports.
+    -->
+    <script id="pandora-report-data" type="application/json">__PANDORA_REPORT_DATA__</script>
+    <div id="root"></div>
+    <script type="module" src="/src/report/main.tsx"></script>
+  </body>
+</html>

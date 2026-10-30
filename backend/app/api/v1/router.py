@@ -15,6 +15,7 @@ from app.api.v1.endpoints.auth import router as auth_router
 from app.api.v1.endpoints.users import router as users_router
 from app.api.v1.endpoints.uploads import router as uploads_router
 from app.api.v1.endpoints.contigs import router as contigs_router
+from app.api.v1.endpoints.reports import router as reports_router
 
 api_router = APIRouter()
 
@@ -42,3 +43,6 @@ api_router.include_router(results_router)
 # Storage endpoints: /api/v1/storage/...
 api_router.include_router(storage_router)
 api_router.include_router(contigs_router)
+
+# Per-job HTML report (REPORTS_ON): /api/v1/reports/...
+api_router.include_router(reports_router)

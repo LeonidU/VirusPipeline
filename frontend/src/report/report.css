@@ -1,0 +1,35 @@
+/* frontend/src/report/report.css — layout and print rules of the standalone report */
+
+html {
+  scroll-behavior: smooth;
+  scroll-padding-top: 4.5rem; /* sticky header + nav */
+}
+
+.report-section {
+  break-inside: avoid-page;
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #fff !important;
+  }
+  .report-section {
+    box-shadow: none !important;
+    border: 1px solid #e5e7eb;
+    page-break-inside: avoid;
+  }
+  .report-section + .report-section {
+    page-break-before: auto;
+  }
+  a[href^='#'] {
+    text-decoration: none;
+    color: inherit;
+  }
+  /* Tables: repeat headers on every printed page */
+  thead {
+    display: table-header-group;
+  }
+}

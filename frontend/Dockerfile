@@ -5,7 +5,9 @@ COPY package*.json ./
 RUN npm ci --silent
 COPY . .
 RUN npm install --save-dev terser
-RUN npx vite build
+# Application, then the self-contained report template (dist/report.html);
+# the second build keeps dist/ (emptyOutDir: false in vite.report.config.ts).
+RUN npx vite build && npx vite build --config vite.report.config.ts
 
 # Production stage
 FROM nginx:alpine

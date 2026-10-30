@@ -86,6 +86,19 @@ export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({ children
   return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;
 };
 
+/**
+ * Translator bound to a fixed language, for code that runs outside the React
+ * provider (the standalone HTML report sets its language from the report data).
+ */
+export function makeTranslator(lang: Lang): (key: TranslationKey, params?: Params) => string {
+  const dict = DICTS[lang] ?? en;
+  return (key, params) => interpolate(dict[key] ?? en[key] ?? key, params);
+}
+
+export function htmlLang(lang: Lang): string {
+  return HTML_LANG[lang];
+}
+
 export function useI18n(): I18nContextValue {
   const ctx = useContext(I18nContext);
   if (!ctx) {
