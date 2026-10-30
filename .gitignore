@@ -1,5 +1,5 @@
 host
-db
+./db
 ./backend/app/api/websocket/__pycache__
 ./backend/app/api/__pycache__
 ./backend/app/api/v1/__pycache__
