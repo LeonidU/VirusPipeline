@@ -1,8 +1,8 @@
 // frontend/src/report/sections/Viruses.tsx — consolidated virus table, joined with variant-calling results
 import React, { useMemo } from 'react';
 import { useReport } from '../context';
-import { Section, Badge, DIVERGENCE_COLORS, fmtNum, fmtPct } from '../ui';
-import type { ReferenceFinding, ReferenceSummary, TopVirus } from '../types';
+import { Section, Badge, DIVERGENCE_COLORS, fmtInt, fmtNum, fmtPct } from '../ui';
+import type { ReferenceFinding, ReferenceSummary, ToolEvidence, TopVirus } from '../types';
 import { divKey } from './keys';
 
 const RANK: Record<string, string> = { S: 'species', S1: 'subspecies', S2: 'strain', G: 'genus' };
@@ -51,8 +51,9 @@ export const Viruses: React.FC = () => {
                 <th className="px-3 py-2">{t('report.viruses.name')}</th>
                 <th className="px-3 py-2">{t('report.viruses.taxid')}</th>
                 <th className="px-3 py-2">{t('report.viruses.rank')}</th>
-                <th className="px-3 py-2 text-right">{t('report.viruses.confidence')}</th>
-                <th className="px-3 py-2">{t('report.viruses.tools')}</th>
+                <th className="px-3 py-2 text-right" title={t('report.viruses.krakenHint')}>{t('report.viruses.kraken')}</th>
+                <th className="px-3 py-2 text-right" title={t('report.viruses.ntHint')}>{t('report.viruses.nt')}</th>
+                <th className="px-3 py-2 text-right" title={t('report.viruses.protHint')}>{t('report.viruses.prot')}</th>
                 {hasVariants && (
                   <>
                     <th className="px-3 py-2">{t('report.viruses.reference')}</th>
@@ -75,8 +76,9 @@ export const Viruses: React.FC = () => {
                     ) : '–'}
                   </td>
                   <td className="px-3 py-2 text-xs text-gray-600">{RANK[r.rank ?? ''] ?? r.rank}</td>
-                  <td className="px-3 py-2 text-right tabular-nums">{fmtPct(r.confidence, 2)}</td>
-                  <td className="px-3 py-2 text-xs text-gray-600">{(r.tools ?? []).join(', ')}</td>
+                  <EvidenceCell e={r.evidence?.kraken2} />
+                  <EvidenceCell e={r.evidence?.mmseqs2_nucleotide} />
+                  <EvidenceCell e={r.evidence?.mmseqs2_protein} />
                   {hasVariants && (
                     <>
                       <td className="px-3 py-2 font-mono text-xs">
@@ -102,3 +104,17 @@ export const Viruses: React.FC = () => {
     </Section>
   );
 };
+
+/** Count + the tool's own percentage; blank when the tool did not report the taxon. */
+const EvidenceCell: React.FC<{ e?: ToolEvidence }> = ({ e }) => (
+  <td className="px-3 py-2 text-right tabular-nums">
+    {e ? (
+      <>
+        {fmtInt(e.count)}
+        <span className="text-gray-400 text-xs ml-1">({fmtPct(e.percentage, e.percentage < 1 ? 2 : 1)})</span>
+      </>
+    ) : (
+      <span className="text-gray-300">–</span>
+    )}
+  </td>
+);

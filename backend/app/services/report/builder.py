@@ -7,13 +7,15 @@ from __future__ import annotations
 import json
 import logging
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from app.core.config import settings
 from app.services.report import llm
+from app.services.report.archive import ExtractedArchive, find_archive
 from app.services.report.findings import compute_findings
 from app.services.report.tiers import compute_tiers
-from app.services.report.variants import load_variants
+from app.services.report.variants import load_variants_from_results_json, load_variants_from_tree
+from app.services.report.vera_parse import parse_results_tree
 
 logger = logging.getLogger(__name__)
 
@@ -86,11 +88,48 @@ def read_results_json(client, bucket: str, objects: List[str]) -> Optional[Dict[
         return None
 
 
+def load_results(client, bucket: str, objects: List[str]) -> Tuple[Dict[str, Any], Dict[str, Any], str]:
+    """
+    Results of the job as (results_json, variants, source).
+
+    Preferred: download the results archive and parse the tree with vera_parse —
+    that is the complete output (taxonomy tables, pivot, variants/ with every
+    call), read exactly as the pipeline image reads it. Fallback: the stored
+    results.json (older runs without an archive, or a download failure).
+    """
+    stored = read_results_json(client, bucket, objects) or {}
+    archive = find_archive(objects)
+    if archive:
+        try:
+            with ExtractedArchive(client, bucket, archive) as tree:
+                parsed = parse_results_tree(tree)
+                variants = load_variants_from_tree(tree)
+            # keep the run header (job_id, success, exit code...) of the stored file
+            header = {k: v for k, v in stored.items()
+                      if k in ("success", "job_id", "pipeline", "nextflow_exit_code", "error",
+                               "execution_time_seconds", "output_archive_key")}
+            return {**header, **parsed}, variants, "archive"
+        except Exception as e:  # noqa: BLE001
+            logger.warning("report: archive %s unusable (%s); using stored results.json", archive, e)
+    return stored, load_variants_from_results_json(stored), "results.json"
+
+
+# What of results.json the browser still needs: the page itself parses coverage /
+# host removal from it when its own copy lacks them (buildReport.ts). Everything
+# else (reports, LCA tables, pivot, the virus list) is already turned into
+# tiers / findings here and would only bloat the HTML (≈1 MB for a typical run).
+_RESULTS_JSON_KEEP = ("success", "job_id", "pipeline", "nextflow_exit_code", "summary",
+                      "assembly", "coverage_source", "coverage", "host_removal", "multiqc")
+
+
+def slim_results_json(rj: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: rj[k] for k in _RESULTS_JSON_KEEP if k in rj}
+
+
 def build_report_payload(client, bucket: str, objects: List[str], job, language: str,
                          with_llm: bool = True) -> Dict[str, Any]:
-    results_json = read_results_json(client, bucket, objects) or {}
+    results_json, variants, results_source = load_results(client, bucket, objects)
     tiers = compute_tiers(results_json)
-    variants = load_variants(client, bucket, objects)
     findings = compute_findings(results_json, variants, tiers)
 
     jb = job_block(job)
@@ -108,6 +147,10 @@ def build_report_payload(client, bucket: str, objects: List[str], job, language:
         "job": jb,
         "platform": {"name": "Pandora", "api_name": settings.APP_NAME, "api_version": settings.APP_VERSION},
         "tools_run": (results_json.get("summary") or {}).get("tools_run") or [],
+        "results_source": results_source,
+        # Re-parsed results for the browser: the page may have loaded an older
+        # results.json that misses mmseqs/coverage; the report prefers this one.
+        "results_json": slim_results_json(results_json),
         "assembly": results_json.get("assembly") or {},
         "execution_trace": results_json.get("execution_trace") or [],
         "tiers": tiers,
@@ -123,5 +166,6 @@ def build_report_payload(client, bucket: str, objects: List[str], job, language:
             "prompt_version": llm_result["prompt_version"],
             "input_sha256": llm_result["input_sha256"],
             "tier_rule_version": tiers["rule_version"],
+            "results_source": results_source,
         },
     }

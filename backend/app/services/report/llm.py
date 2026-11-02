@@ -127,6 +127,9 @@ def build_llm_input(job: Dict[str, Any], findings: Dict[str, Any], tiers: Dict[s
         "divergence_thresholds": findings.get("thresholds"),
         "tiers": {s: v["counts"] for s, v in (tiers.get("per_sample") or {}).items()},
         "global_flags": findings.get("global_flags"),
+        "top_viruses_units": "evidence[tool].count is what that tool classified to the taxon: kraken2 = reads, "
+                             "mmseqs2_nucleotide = assembled contigs, mmseqs2_protein = predicted ORFs; "
+                             "percentages have different denominators per tool and must not be compared across tools",
         "top_viruses": findings.get("top_viruses"),
         "references": refs,
     }

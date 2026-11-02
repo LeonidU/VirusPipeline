@@ -81,6 +81,8 @@ RUN chmod +x /root/wf_vera_entrypoint.sh
 
 # Result parser: converts Nextflow outputs → structured JSON
 COPY parse_vera_results.py /root/parse_vera_results.py
+# File discovery + parsing shared with the platform backend (app/services/report/vera_parse.py)
+COPY vera_parse.py /root/vera_parse.py
 
 # Standard mount points for VirusPipeline
 RUN mkdir -p /output/ /input/ /db/

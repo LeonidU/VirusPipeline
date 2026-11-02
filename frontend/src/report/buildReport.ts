@@ -4,7 +4,9 @@
 // report template (dist/report.html, built by vite.report.config.ts) and hand the
 // finished self-contained HTML to the user as a download.
 
-import type { VeraPipelineResults } from '../utils/veraResults';
+import {
+  parseCoverageFromResults, parseHostRemovalFromResults, type VeraPipelineResults,
+} from '../utils/veraResults';
 import type { ReportData, ReportServerPayload, ReportLang } from './types';
 
 const PLACEHOLDER = '__PANDORA_REPORT_DATA__';
@@ -60,7 +62,36 @@ export function assembleReportData(
   resultsJson: Record<string, unknown> | null,
   source: { bucket: string; folder: string; lca_path?: string | null },
 ): ReportData {
-  return { schema_version: 1, ...server, results, results_json: resultsJson, source };
+  // The server re-parses the full results archive; it may know coverage / host
+  // removal the page's (older) results.json did not have.
+  const serverJson = server.results_json ?? null;
+  const coverage = results.coverage ?? (serverJson ? parseCoverageFromResults(serverJson) : undefined);
+  const merged: VeraPipelineResults = {
+    ...results,
+    coverage,
+    hostRemoval: results.hostRemoval ?? (serverJson ? parseHostRemovalFromResults(serverJson) : undefined),
+    lcaResults: slimLca(results.lcaResults, coverage),
+  };
+  const { results_json: _drop, ...rest } = server;
+  void _drop;
+  return { schema_version: 1, ...rest, results: merged, results_json: serverJson ?? resultsJson, source };
+}
+
+// "NODE_3_length_5771_cov_3.98[_frame=1_begin=..]" -> "NODE_3" (same key as ContigCoveragePlot)
+const contigKey = (id: string): string => {
+  const m = id.match(/^(NODE_\d+)(?:_|$)/);
+  return m ? m[1] : id.split('_frame')[0];
+};
+
+/**
+ * The page's LCA table can hold one row per ORF (tens of thousands, mostly
+ * unclassified). The report only needs the rows that colour the coverage plot:
+ * classified rows, plus any row of a contig that has coverage data.
+ */
+export function slimLca(entries: VeraPipelineResults['lcaResults'], coverage: VeraPipelineResults['coverage']) {
+  const covered = new Set<string>();
+  for (const rows of Object.values(coverage ?? {})) for (const c of rows) covered.add(contigKey(c.contig));
+  return entries.filter((e) => (e.taxId && e.taxId !== 0) || covered.has(contigKey(e.sequenceId)));
 }
 
 /** Embed the JSON safely inside <script type="application/json"> (no "</script>" or U+2028/9 surprises). */

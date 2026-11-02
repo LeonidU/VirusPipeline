@@ -61,11 +61,17 @@ export interface TierContig {
   prot_taxid?: string | null;
   prot_rank?: string | null;
   prot_name?: string | null;
+  prot_conclusion?: string | null; // clean / mixed / unstable lineage (from *_selected.tsv)
 }
 
 export interface TiersBlock {
   rule_version: string;
-  per_sample: Record<string, { counts: Record<Tier, number>; contigs: TierContig[] }>;
+  per_sample: Record<string, {
+    counts: Record<Tier, number>;
+    n_scope?: number;              // viral-candidate contigs that were tiered
+    n_assembled?: number | null;   // all assembled contigs (UNCLASSIFIED = n_assembled − classified)
+    contigs: TierContig[];
+  }>;
 }
 
 // ---------------------------------------------------------------- variants
@@ -157,6 +163,12 @@ export interface ReferenceFinding {
   metrics: Record<string, number | string | null>;
 }
 
+export interface ToolEvidence {
+  count: number;       // what the tool classified to the taxon (clade count)
+  percentage: number;  // of that tool's own denominator — not comparable across tools
+  unit: 'reads' | 'contigs' | 'ORFs' | string;
+}
+
 export interface TopVirus {
   sample?: string;
   virus_name?: string;
@@ -165,6 +177,7 @@ export interface TopVirus {
   confidence?: number;
   num_tools_detected?: number;
   tools?: string[];
+  evidence?: Record<string, ToolEvidence>; // kraken2 / mmseqs2_nucleotide / mmseqs2_protein
 }
 
 export interface FindingsBlock {
@@ -216,6 +229,10 @@ export interface ReportServerPayload {
   job: ReportJob;
   platform: { name: string; api_name?: string; api_version?: string };
   tools_run: string[];
+  // 'archive' = re-parsed from wf_vera_results.tar.gz with vera_parse; 'results.json' = stored file
+  results_source?: 'archive' | 'results.json' | string;
+  // Re-parsed results.json (ORF-level protein LCA and raw Kraken2 reports stripped)
+  results_json?: Record<string, unknown> | null;
   assembly: Record<string, AssemblyStats>;
   execution_trace: Record<string, string>[];
   tiers: TiersBlock;

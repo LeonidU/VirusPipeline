@@ -1,21 +1,26 @@
 """
-Load the variant-calling outputs of a job from object storage.
+Variant-calling outputs of a job, for the report.
 
-wf-vera (bin/summarize_variants.py) writes, per sample, under variants/:
+wf-vera (bin/summarize_variants.py) writes, per sample, under variants/<sample>/:
   <sample>_variants.json          per-reference summary + strongest PASS variants
   <sample>_variants.tsv           every call with its filter status
   <sample>_variant_summary.tsv    one row per reference (same fields as the JSON)
 
-The report uses the JSON for thresholds/definitions and the per-reference summary,
-and the TSV for the complete variant table (PASS and filtered calls alike).
+Only the archive (wf_vera_results.tar.gz) holds these files — the worker uploads
+just *_report / *_lca.tsv / contigs / results.json as separate objects — so the
+report reads them from the extracted archive (`load_variants_from_tree`). The
+compact JSON payloads are also embedded in results.json by vera_parse
+(`results["variants"]`), which is the fallback when the archive is unavailable.
 """
 
 from __future__ import annotations
 
 import csv
+import glob
 import io
 import json
 import logging
+import os
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -27,22 +32,11 @@ _NUMERIC_COLUMNS = {
 }
 
 
-def _read_object(client, bucket: str, path: str) -> Optional[str]:
-    try:
-        resp = client.get_object(bucket, path)
-        try:
-            return resp.read().decode("utf-8")
-        finally:
-            resp.close()
-            resp.release_conn()
-    except Exception as e:  # noqa: BLE001 — a missing/corrupt file must not kill the report
-        logger.warning("report: cannot read %s/%s: %s", bucket, path, e)
-        return None
-
-
 def _coerce(row: Dict[str, str]) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     for k, v in row.items():
+        if k is None:
+            continue
         if v is None or v == "" or v == "nan":
             out[k] = None
             continue
@@ -51,81 +45,77 @@ def _coerce(row: Dict[str, str]) -> Dict[str, Any]:
             out[k] = v
             continue
         try:
-            out[k] = conv(float(v)) if conv is int else conv(v)
+            out[k] = int(float(v)) if conv is int else float(v)
         except ValueError:
             out[k] = v
     return out
 
 
-def _parse_tsv(text: str) -> List[Dict[str, Any]]:
-    reader = csv.DictReader(io.StringIO(text), delimiter="\t")
-    return [_coerce(r) for r in reader]
+def parse_calls_tsv(text: str) -> List[Dict[str, Any]]:
+    return [_coerce(r) for r in csv.DictReader(io.StringIO(text), delimiter="\t")]
 
 
-def _sample_from(path: str, suffix: str) -> str:
-    base = path.rsplit("/", 1)[-1]
-    return base[: -len(suffix)] if base.endswith(suffix) else base
+def _empty() -> Dict[str, Any]:
+    return {"available": False, "caller": None, "platform": None,
+            "thresholds": {}, "definitions": {}, "samples": [], "files": []}
 
 
-def load_variants(client, bucket: str, objects: List[str]) -> Dict[str, Any]:
-    """
-    `objects` — every object name of the job (already listed by the caller).
-    Returns
-      {
-        "available": bool,
-        "caller": "lofreq"|"ivar"|None, "platform": str|None,
-        "thresholds": {...}, "definitions": {...},
-        "samples": [
-          { "sample", "n_variants_total", "n_variants_pass",
-            "references": [ {...summary row..., "variants": [...], "variants_not_shown": n} ],
-            "calls": [ {...every row of <sample>_variants.tsv...} ] }
-        ],
-        "files": [object names used]
-      }
-    """
-    var_objects = [o for o in objects if "/variants/" in f"/{o}"]
-    json_paths = sorted(o for o in var_objects if o.endswith("_variants.json"))
-    tsv_paths = {_sample_from(o, "_variants.tsv"): o
-                 for o in var_objects if o.endswith("_variants.tsv")}
+def _add_sample(result: Dict[str, Any], payload: Dict[str, Any], sample: str,
+                calls: List[Dict[str, Any]], files: List[str]) -> None:
+    result["files"].extend(files)
+    result["caller"] = result["caller"] or payload.get("caller")
+    result["platform"] = result["platform"] or payload.get("platform")
+    result["thresholds"] = result["thresholds"] or payload.get("thresholds") or {}
+    result["definitions"] = result["definitions"] or payload.get("definitions") or {}
+    result["samples"].append({
+        "sample": sample,
+        "n_variants_total": payload.get("n_variants_total"),
+        "n_variants_pass": payload.get("n_variants_pass"),
+        "references": payload.get("references") or [],
+        "calls": calls,
+    })
 
-    result: Dict[str, Any] = {
-        "available": False, "caller": None, "platform": None,
-        "thresholds": {}, "definitions": {}, "samples": [], "files": [],
-    }
-    if not json_paths:
-        return result
 
-    for jp in json_paths:
-        raw = _read_object(client, bucket, jp)
-        if raw is None:
+def load_variants_from_tree(root: str) -> Dict[str, Any]:
+    """Read variants/<sample>/* from an extracted results archive."""
+    result = _empty()
+    for jp in sorted(glob.glob(os.path.join(root, "**", "*_variants.json"), recursive=True)):
+        if "/variants/" not in f"/{os.path.relpath(jp, root).replace(os.sep, '/')}":
             continue
         try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError as e:
+            with open(jp) as fh:
+                payload = json.load(fh)
+        except Exception as e:  # noqa: BLE001
             logger.warning("report: %s is not valid JSON: %s", jp, e)
             continue
-        sample = payload.get("sample") or _sample_from(jp, "_variants.json")
-        result["files"].append(jp)
-        result["caller"] = result["caller"] or payload.get("caller")
-        result["platform"] = result["platform"] or payload.get("platform")
-        result["thresholds"] = result["thresholds"] or payload.get("thresholds") or {}
-        result["definitions"] = result["definitions"] or payload.get("definitions") or {}
-
+        sample = payload.get("sample") or os.path.basename(jp)[: -len("_variants.json")]
+        files = [os.path.relpath(jp, root)]
         calls: List[Dict[str, Any]] = []
-        tsv_path = tsv_paths.get(sample)
-        if tsv_path:
-            text = _read_object(client, bucket, tsv_path)
-            if text:
-                calls = _parse_tsv(text)
-                result["files"].append(tsv_path)
+        tsv = os.path.join(os.path.dirname(jp), f"{sample}_variants.tsv")
+        if os.path.isfile(tsv):
+            try:
+                with open(tsv) as fh:
+                    calls = parse_calls_tsv(fh.read())
+                files.append(os.path.relpath(tsv, root))
+            except Exception as e:  # noqa: BLE001
+                logger.warning("report: cannot read %s: %s", tsv, e)
+        _add_sample(result, payload, sample, calls, files)
+    result["available"] = bool(result["samples"])
+    return result
 
-        result["samples"].append({
-            "sample": sample,
-            "n_variants_total": payload.get("n_variants_total"),
-            "n_variants_pass": payload.get("n_variants_pass"),
-            "references": payload.get("references") or [],
-            "calls": calls,
-        })
 
+def load_variants_from_results_json(results_json: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Fallback: the compact payloads vera_parse embeds in results.json (no full call table)."""
+    result = _empty()
+    for sample, payload in ((results_json or {}).get("variants") or {}).items():
+        if not isinstance(payload, dict) or payload.get("parse_error"):
+            continue
+        # Reconstruct a call list from the strongest variants kept per reference.
+        calls = []
+        for ref in payload.get("references") or []:
+            for v in ref.get("variants") or []:
+                calls.append({"sample": sample, "reference": ref.get("reference"),
+                              "taxon_name": ref.get("taxon_name"), "filter": "PASS", **v})
+        _add_sample(result, payload, sample, calls, [f"results.json:variants.{sample}"])
     result["available"] = bool(result["samples"])
     return result

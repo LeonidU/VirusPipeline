@@ -34,7 +34,11 @@ export const Classification: React.FC = () => {
             const total = TIERS.reduce((a, k) => a + (counts[k] ?? 0), 0) || 1;
             return (
               <div key={sample}>
-                {samples.length > 1 && <div className="text-sm font-mono text-gray-600 mb-1">{sample}</div>}
+                <div className="text-xs text-gray-500 mb-1">
+                  {samples.length > 1 && <span className="font-mono text-gray-600 mr-2">{sample}</span>}
+                  {t('report.class.scope', { n: perSample[sample].n_scope ?? total })}
+                  {perSample[sample].n_assembled ? <> · {t('report.class.assembled', { n: perSample[sample].n_assembled })}</> : null}
+                </div>
                 <div className="flex h-6 w-full rounded overflow-hidden border border-gray-200" role="img" aria-label={t('report.class.tiers')}>
                   {TIERS.map((k) => {
                     const n = counts[k] ?? 0;

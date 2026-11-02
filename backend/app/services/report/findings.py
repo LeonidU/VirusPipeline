@@ -10,7 +10,12 @@ Divergence classes (per reference, from the consensus identity estimate):
   variant             identity >= 0.97    same species, distinct strain / variant
   divergent_lineage   identity >= 0.90    clearly distinct lineage of the same species
   highly_divergent    identity <  0.90    reads still map, but the sequence is far away
-  insufficient_data   too few callable bases (status low_coverage) or no reads
+  insufficient_data   no reads, or fewer than `min_callable_bases` callable positions
+
+A reference with status low_coverage (callable < 50% of its length) but enough
+callable bases still gets a class from its identity — the partial coverage is
+reported as a flag, not hidden behind insufficient_data (a 28 kb coronavirus with
+12 kb callable and 1,000 SNVs is clearly divergent, whatever the breadth).
 """
 
 from __future__ import annotations
@@ -28,14 +33,20 @@ THRESHOLDS: Dict[str, Any] = {
     "mixed_population_min_max_af": 0.20,
     "hotspot_window_bp": 500,
     "hotspot_min_variants": 5,
+    # a window is a hotspot only when it is this many times denser than the
+    # reference-wide average — otherwise a uniformly divergent genome (97%
+    # identity ≈ 15 SNV / 500 bp) would be "hotspots" from end to end
+    "hotspot_enrichment": 3.0,
     "high_unclassified_pct": 50.0,
+    "min_callable_bases": 500,
 }
 
 
 def divergence_class(ref: Dict[str, Any]) -> str:
     status = ref.get("status")
     ident = ref.get("consensus_identity_est")
-    if status in ("no_reads", "low_coverage") or ident is None:
+    callable_bases = ref.get("callable_bases") or 0
+    if status == "no_reads" or ident is None or callable_bases < THRESHOLDS["min_callable_bases"]:
         return "insufficient_data"
     if ident >= THRESHOLDS["identity_same_strain"]:
         return "same_strain"
@@ -55,6 +66,8 @@ def _hotspots(calls: List[Dict[str, Any]], reference: str, ref_length: Optional[
     )
     if len(positions) < THRESHOLDS["hotspot_min_variants"]:
         return []
+    expected = len(positions) * win / ref_length if ref_length else 0.0
+    min_n = max(THRESHOLDS["hotspot_min_variants"], THRESHOLDS["hotspot_enrichment"] * expected)
     out: List[Dict[str, Any]] = []
     j = 0
     i = 0
@@ -63,7 +76,7 @@ def _hotspots(calls: List[Dict[str, Any]], reference: str, ref_length: Optional[
         while j < len(positions) and positions[j] < start + win:
             j += 1
         n = j - i
-        if n >= THRESHOLDS["hotspot_min_variants"]:
+        if n >= min_n:
             end = min(start + win - 1, ref_length or start + win - 1)
             out.append({"start": start, "end": end, "n_variants": n})
             i = j  # skip past this window
@@ -138,22 +151,46 @@ def _global_flags(results_json: Dict[str, Any], tiers: Dict[str, Any]) -> List[s
     return sorted(set(flags))
 
 
-def top_viruses(results_json: Dict[str, Any], limit: int = 25) -> List[Dict[str, Any]]:
-    """Consolidated virus list from parse_vera_results.py, flattened and capped."""
+# Per-tool evidence behind a detected taxon. The three tools count different
+# things, so their percentages are NOT comparable: Kraken2 classifies reads,
+# the MMseqs2 nucleotide search classifies assembled contigs, the MMseqs2
+# protein search classifies predicted ORFs. The report shows the raw counts
+# side by side instead of a single "confidence" percentage.
+TOOL_UNITS = {"kraken2": "reads", "mmseqs2_nucleotide": "contigs", "mmseqs2_protein": "ORFs"}
+
+
+def top_viruses(results_json: Dict[str, Any], limit: int = 30) -> List[Dict[str, Any]]:
+    """
+    Consolidated virus list from vera_parse.consolidate_viruses, flattened and capped.
+    Taxa seen by several tools rank first, then by nucleotide contigs, then Kraken2 reads.
+    """
     out: List[Dict[str, Any]] = []
     for block in results_json.get("viruses") or []:
         sample = block.get("sample")
         for v in block.get("viruses") or []:
+            evidence: Dict[str, Dict[str, Any]] = {}
+            for src in v.get("sources") or []:
+                tool = src.get("tool")
+                if not tool:
+                    continue
+                cur = evidence.setdefault(tool, {"count": 0, "percentage": 0.0, "unit": TOOL_UNITS.get(tool, "hits")})
+                cur["count"] = max(cur["count"], int(src.get("reads_clade") or 0))
+                cur["percentage"] = max(cur["percentage"], float(src.get("percentage") or 0))
             out.append({
                 "sample": sample,
                 "virus_name": v.get("virus_name"),
                 "taxid": v.get("taxid"),
                 "rank": v.get("rank"),
                 "confidence": v.get("confidence"),
-                "num_tools_detected": v.get("num_tools_detected"),
-                "tools": sorted({s.get("tool") for s in v.get("sources") or [] if s.get("tool")}),
+                "num_tools_detected": len(evidence),
+                "tools": sorted(evidence),
+                "evidence": evidence,
             })
-    out.sort(key=lambda x: -(x.get("confidence") or 0))
+    out.sort(key=lambda x: (
+        -(x.get("num_tools_detected") or 0),
+        -(x["evidence"].get("mmseqs2_nucleotide", {}).get("count", 0)),
+        -(x["evidence"].get("kraken2", {}).get("count", 0)),
+    ))
     return out[:limit]
 
 
