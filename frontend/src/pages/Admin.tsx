@@ -8,6 +8,7 @@ import {
   Loader2,
   AlertCircle,
   ShieldCheck,
+  ShieldOff,
   Clock,
 } from 'lucide-react';
 import { authService, User } from '../services/auth';
@@ -90,6 +91,32 @@ const Admin: React.FC = () => {
     }
   };
 
+  const setAdmin = async (user: User, isAdmin: boolean) => {
+    const question = isAdmin
+      ? `Make "${user.username}" an administrator?\n\nThey will be able to approve, ` +
+        `delete and promote users, and see every job on the platform.`
+      : `Revoke administrator rights from "${user.username}"?`;
+    if (!confirm(question)) return;
+    setBusyId(user.id);
+    setError(null);
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/v1/users/${user.id}/admin`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ is_admin: isAdmin }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || 'Failed to update admin status');
+      }
+      await fetchUsers();
+    } catch (e: any) {
+      setError(e.message);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const pending = users.filter((u) => !u.is_active);
   const active = users.filter((u) => u.is_active);
 
@@ -122,6 +149,26 @@ const Admin: React.FC = () => {
               <UserCheck className="w-4 h-4" />
             )}
             Approve
+          </button>
+        )}
+        {!showApprove && me?.id !== user.id && (
+          <button
+            onClick={() => setAdmin(user, !user.is_admin)}
+            disabled={busyId === user.id}
+            title={user.is_admin ? 'Revoke administrator rights' : 'Grant administrator rights'}
+            className={
+              'flex items-center gap-1 px-3 py-1.5 text-sm border rounded disabled:opacity-50 ' +
+              (user.is_admin
+                ? 'border-gray-300 text-gray-700 hover:bg-gray-50'
+                : 'border-green-600 text-green-700 hover:bg-green-50')
+            }
+          >
+            {user.is_admin ? (
+              <ShieldOff className="w-4 h-4" />
+            ) : (
+              <ShieldCheck className="w-4 h-4" />
+            )}
+            {user.is_admin ? 'Revoke admin' : 'Make admin'}
           </button>
         )}
         {me?.id !== user.id && (

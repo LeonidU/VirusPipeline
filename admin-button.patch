@@ -1,0 +1,140 @@
+diff --git a/backend/app/api/v1/endpoints/users.py b/backend/app/api/v1/endpoints/users.py
+index ca7b2cc..52fcdb6 100644
+--- a/backend/app/api/v1/endpoints/users.py
++++ b/backend/app/api/v1/endpoints/users.py
+@@ -17,7 +17,7 @@ from app.core.config import settings
+ from app.db.session import get_db
+ from app.models.job import Job
+ from app.models.user import User
+-from app.schemas.user import UserOut
++from app.schemas.user import UserAdminUpdate, UserOut
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -67,6 +67,38 @@ def approve_user(
+         )
+     return user
+ 
++
++@router.put("/{user_id}/admin", response_model=UserOut)
++def set_admin(
++    user_id: int,
++    payload: UserAdminUpdate,
++    db: Session = Depends(get_db),
++    admin: User = Depends(require_admin),
++):
++    """Grant or revoke administrator rights. Admins cannot change their own
++    flag, which also guarantees at least one admin (the caller) remains."""
++    user = db.query(User).filter(User.id == user_id).first()
++    if not user:
++        raise HTTPException(status_code=404, detail="User not found")
++    if user.id == admin.id:
++        raise HTTPException(
++            status_code=400, detail="You cannot change your own admin status"
++        )
++    if payload.is_admin and not user.is_active:
++        raise HTTPException(
++            status_code=400, detail="Approve the user before making them an admin"
++        )
++
++    user.is_admin = payload.is_admin
++    db.commit()
++    db.refresh(user)
++    logger.info(
++        "%s %s admin rights for user %s",
++        admin.username, "granted" if payload.is_admin else "revoked", user.username,
++    )
++    return user
++
++
+ def _purge_user_data(db: Session, username: str) -> dict:
+     """Delete a user's job rows and their MinIO objects."""
+     from minio.deleteobjects import DeleteObject
+diff --git a/backend/app/schemas/user.py b/backend/app/schemas/user.py
+index 314141f..2343125 100644
+--- a/backend/app/schemas/user.py
++++ b/backend/app/schemas/user.py
+@@ -30,6 +30,11 @@ class UserOut(BaseModel):
+         from_attributes = True
+ 
+ 
++class UserAdminUpdate(BaseModel):
++    """Body of PUT /users/{id}/admin."""
++    is_admin: bool
++
++
+ class LoginRequest(BaseModel):
+     username: str
+     password: str
+diff --git a/frontend/src/pages/Admin.tsx b/frontend/src/pages/Admin.tsx
+index c37fff4..bad4766 100644
+--- a/frontend/src/pages/Admin.tsx
++++ b/frontend/src/pages/Admin.tsx
+@@ -8,6 +8,7 @@ import {
+   Loader2,
+   AlertCircle,
+   ShieldCheck,
++  ShieldOff,
+   Clock,
+ } from 'lucide-react';
+ import { authService, User } from '../services/auth';
+@@ -90,6 +91,32 @@ const Admin: React.FC = () => {
+     }
+   };
+ 
++  const setAdmin = async (user: User, isAdmin: boolean) => {
++    const question = isAdmin
++      ? `Make "${user.username}" an administrator?\n\nThey will be able to approve, ` +
++        `delete and promote users, and see every job on the platform.`
++      : `Revoke administrator rights from "${user.username}"?`;
++    if (!confirm(question)) return;
++    setBusyId(user.id);
++    setError(null);
++    try {
++      const res = await fetch(`${API_BASE_URL}/api/v1/users/${user.id}/admin`, {
++        method: 'PUT',
++        headers: { 'Content-Type': 'application/json' },
++        body: JSON.stringify({ is_admin: isAdmin }),
++      });
++      if (!res.ok) {
++        const err = await res.json().catch(() => ({}));
++        throw new Error(err.detail || 'Failed to update admin status');
++      }
++      await fetchUsers();
++    } catch (e: any) {
++      setError(e.message);
++    } finally {
++      setBusyId(null);
++    }
++  };
++
+   const pending = users.filter((u) => !u.is_active);
+   const active = users.filter((u) => u.is_active);
+ 
+@@ -124,6 +151,26 @@ const Admin: React.FC = () => {
+             Approve
+           </button>
+         )}
++        {!showApprove && me?.id !== user.id && (
++          <button
++            onClick={() => setAdmin(user, !user.is_admin)}
++            disabled={busyId === user.id}
++            title={user.is_admin ? 'Revoke administrator rights' : 'Grant administrator rights'}
++            className={
++              'flex items-center gap-1 px-3 py-1.5 text-sm border rounded disabled:opacity-50 ' +
++              (user.is_admin
++                ? 'border-gray-300 text-gray-700 hover:bg-gray-50'
++                : 'border-green-600 text-green-700 hover:bg-green-50')
++            }
++          >
++            {user.is_admin ? (
++              <ShieldOff className="w-4 h-4" />
++            ) : (
++              <ShieldCheck className="w-4 h-4" />
++            )}
++            {user.is_admin ? 'Revoke admin' : 'Make admin'}
++          </button>
++        )}
+         {me?.id !== user.id && (
+           <button
+             onClick={() => remove(user)}

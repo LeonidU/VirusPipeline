@@ -30,6 +30,11 @@ class UserOut(BaseModel):
         from_attributes = True
 
 
+class UserAdminUpdate(BaseModel):
+    """Body of PUT /users/{id}/admin."""
+    is_admin: bool
+
+
 class LoginRequest(BaseModel):
     username: str
     password: str

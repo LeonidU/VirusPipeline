@@ -17,7 +17,7 @@ from app.core.config import settings
 from app.db.session import get_db
 from app.models.job import Job
 from app.models.user import User
-from app.schemas.user import UserOut
+from app.schemas.user import UserAdminUpdate, UserOut
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +66,38 @@ def approve_user(
             notify_user_approved, user.email, user.first_name, user.username
         )
     return user
+
+
+@router.put("/{user_id}/admin", response_model=UserOut)
+def set_admin(
+    user_id: int,
+    payload: UserAdminUpdate,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    """Grant or revoke administrator rights. Admins cannot change their own
+    flag, which also guarantees at least one admin (the caller) remains."""
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    if user.id == admin.id:
+        raise HTTPException(
+            status_code=400, detail="You cannot change your own admin status"
+        )
+    if payload.is_admin and not user.is_active:
+        raise HTTPException(
+            status_code=400, detail="Approve the user before making them an admin"
+        )
+
+    user.is_admin = payload.is_admin
+    db.commit()
+    db.refresh(user)
+    logger.info(
+        "%s %s admin rights for user %s",
+        admin.username, "granted" if payload.is_admin else "revoked", user.username,
+    )
+    return user
+
 
 def _purge_user_data(db: Session, username: str) -> dict:
     """Delete a user's job rows and their MinIO objects."""
