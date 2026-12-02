@@ -22,6 +22,7 @@ from app.models.job import Job, JobStatus
 
 from app.core.auth import get_current_user
 from app.models.user import User
+from sqlalchemy.orm import Session, load_only
 
 logger = logging.getLogger(__name__)
 
@@ -133,7 +134,10 @@ async def list_folders(
         # Build DB job lookup
         jobs_by_id: Dict[str, Job] = {}
         try:
-            for j in db.query(Job).all():
+#            for j in db.query(Job).all():
+#                jobs_by_id[j.job_id] = j
+            needed = load_only(Job.job_id, Job.status, Job.submitted_by, Job.pipeline_type)
+            for j in db.query(Job).options(needed).all():
                 jobs_by_id[j.job_id] = j
         except Exception as e:
             logger.warning(f"Could not query jobs table: {e}")
